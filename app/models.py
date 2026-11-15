@@ -19,6 +19,8 @@ class TaskCreate:
     recurrence_weekday: int | None = None
     preferred_time: str | None = None
     deadline: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 @dataclass
@@ -38,11 +40,13 @@ class Task:
     deadline: str | None
     created_at: str
     is_active: bool
+    start_date: str | None = None
+    end_date: str | None = None
 
 
 def task_from_row(row: sqlite3.Row) -> Task:
     """Convert a SQLite database row into a Task object."""
-
+    row_keys = row.keys() if hasattr(row, "keys") else ()
     return Task(
         id=row["id"],
         title=row["title"],
@@ -57,4 +61,6 @@ def task_from_row(row: sqlite3.Row) -> Task:
         deadline=row["deadline"],
         created_at=row["created_at"],
         is_active=bool(row["is_active"]),
+        start_date=row["start_date"] if "start_date" in row_keys else None,
+        end_date=row["end_date"] if "end_date" in row_keys else None,
     )

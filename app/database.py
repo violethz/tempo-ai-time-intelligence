@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     deadline          TEXT,   -- ISO 8601 date or datetime
     created_at        TEXT    NOT NULL
                               DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
-    is_active         INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))
+    is_active         INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    start_date        TEXT,   -- YYYY-MM-DD
+    end_date          TEXT    -- YYYY-MM-DD
 );
 
 CREATE TABLE IF NOT EXISTS task_occurrences (
@@ -91,15 +93,27 @@ def get_connection(db_path=None):
     return conn
 
 
+def _migrate_database(conn: sqlite3.Connection) -> None:
+    """Apply incremental migrations to an existing database if needed."""
+    cursor = conn.execute("PRAGMA table_info(tasks)")
+    columns = {row["name"] for row in cursor.fetchall()}
+    if "start_date" not in columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN start_date TEXT")
+    if "end_date" not in columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN end_date TEXT")
+
+
 def initialize_database(db_path=None):
     """Create the required tables if they do not exist.
     
     Safe to call repeatedly: it only uses CREATE ... IF NOT EXISTS, so
-    existing data is never deleted or duplicated.
+    existing data is never deleted or duplicated. Runs migrations for
+    existing databases to ensure schema is up to date.
     """
     conn = get_connection(db_path)
     try:
         with conn:  # commits on success, rolls back on error
             conn.executescript(SCHEMA)
+            _migrate_database(conn)
     finally:
         conn.close()
