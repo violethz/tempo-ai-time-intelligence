@@ -6,7 +6,13 @@ from datetime import date, datetime
 
 from app.database import get_connection
 from app.models import Task, TaskCreate, task_from_row
-from app.recurrence import reconcile_task_occurrences
+from app.recurrence import (
+    calculate_end_time,
+    create_one_time_occurrence,
+    reconcile_task_occurrences,
+    reschedule_one_time_occurrence,
+    reschedule_one_time_task,
+)
 
 
 PRIORITIES = {"low", "medium", "high"}
@@ -206,6 +212,31 @@ def create_task(
 
             task_id = cursor.lastrowid
 
+            if data.task_type == "one_time" and data.start_date is not None:
+                end_time = calculate_end_time(
+                    data.preferred_time,
+                    data.estimated_minutes,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_occurrences (
+                        task_id,
+                        scheduled_date,
+                        start_time,
+                        end_time,
+                        status
+                    )
+                    VALUES (?, ?, ?, ?, 'pending')
+                    ON CONFLICT(task_id, scheduled_date) DO NOTHING
+                    """,
+                    (
+                        task_id,
+                        data.start_date,
+                        data.preferred_time,
+                        end_time,
+                    ),
+                )
+
         return get_task(task_id, db_path)
 
     finally:
@@ -286,6 +317,23 @@ def update_task(
     proposed = TaskCreate(**current_data)
     validate_task(proposed)
 
+    if "start_date" in changes and existing.task_type == "one_time":
+        conn_check = get_connection(db_path)
+        try:
+            non_pending = conn_check.execute(
+                """
+                SELECT status FROM task_occurrences
+                WHERE task_id = ? AND status IN ('completed', 'skipped')
+                """,
+                (task_id,),
+            ).fetchone()
+            if non_pending is not None:
+                raise ValueError(
+                    f"Cannot reschedule a {non_pending['status']} one-time task."
+                )
+        finally:
+            conn_check.close()
+
     # Store normalized title, just as create_task does.
     if "title" in changes:
         changes = {
@@ -310,7 +358,7 @@ def update_task(
             )
 
         updated_task = get_task(task_id, db_path)
-        if updated_task and updated_task.task_type == "recurring":
+        if updated_task:
             reconcile_task_occurrences(updated_task, db_path)
 
         return updated_task

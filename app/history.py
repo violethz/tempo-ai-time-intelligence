@@ -151,3 +151,38 @@ def get_task_history(
 
     finally:
         conn.close()
+
+
+def reopen_occurrence(occurrence_id: int, db_path=None) -> None:
+    """Revert a completed or skipped occurrence to pending."""
+
+    conn = get_connection(db_path)
+
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                UPDATE task_occurrences
+                SET status = 'pending',
+                    completed_at = NULL
+                WHERE id = ?
+                  AND status IN ('completed', 'skipped')
+                """,
+                (occurrence_id,),
+            )
+
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    "Occurrence not found or already pending."
+                )
+
+            conn.execute(
+                """
+                DELETE FROM task_history
+                WHERE occurrence_id = ?
+                """,
+                (occurrence_id,),
+            )
+
+    finally:
+        conn.close()

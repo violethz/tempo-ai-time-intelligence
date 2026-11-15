@@ -45,6 +45,8 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
       preferred_time or estimated duration changed.
     - Generates new matching occurrences within the previously scheduled window.
     - Preserves all completed and skipped occurrences and their history.
+    - For one-time tasks, reschedules the single pending occurrence to the
+      task's current start_date.
 
     Returns:
         Number of removed pending occurrences.
@@ -64,8 +66,69 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
             ).fetchall()
 
             if not rows:
+                # No existing occurrences — for one-time tasks, create one
+                # if the task is active and has a scheduled date.
+                if (
+                    task.is_active
+                    and task.task_type == "one_time"
+                    and task.start_date is not None
+                ):
+                    end_time = calculate_end_time(
+                        task.preferred_time,
+                        task.estimated_minutes,
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO task_occurrences (
+                            task_id, scheduled_date, start_time, end_time
+                        )
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(task_id, scheduled_date) DO NOTHING
+                        """,
+                        (
+                            task.id,
+                            task.start_date,
+                            task.preferred_time,
+                            end_time,
+                        ),
+                    )
                 return 0
 
+            # --- One-time task reconciliation ---
+            if task.task_type == "one_time":
+                end_time = calculate_end_time(
+                    task.preferred_time,
+                    task.estimated_minutes,
+                )
+                for row in rows:
+                    if row["status"] == "pending":
+                        if not task.is_active:
+                            # Archived — remove pending occurrence
+                            conn.execute(
+                                "DELETE FROM task_occurrences WHERE id = ?",
+                                (row["id"],),
+                            )
+                            deleted_count += 1
+                        elif task.start_date is not None:
+                            # Reschedule to the new date and update times
+                            conn.execute(
+                                """
+                                UPDATE task_occurrences
+                                SET scheduled_date = ?,
+                                    start_time = ?,
+                                    end_time = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    task.start_date,
+                                    task.preferred_time,
+                                    end_time,
+                                    row["id"],
+                                ),
+                            )
+                return deleted_count
+
+            # --- Recurring task reconciliation ---
             pending_dates = []
             max_date = None
 
@@ -147,12 +210,245 @@ def calculate_end_time(
     return end.strftime("%H:%M")
 
 
+def create_one_time_occurrence(
+    task_id: int,
+    scheduled_date: date | str,
+    db_path=None,
+) -> int:
+    """Create exactly one occurrence for a one-time task.
+
+    Args:
+        task_id: ID of an existing one-time task.
+        scheduled_date: Date object or ISO string (YYYY-MM-DD).
+        db_path: Optional SQLite database path.
+
+    Returns:
+        The integer ID of the created occurrence.
+
+    Raises:
+        ValueError: If task does not exist, is not a one_time task,
+                    scheduled_date is invalid, or an occurrence already exists.
+    """
+    if isinstance(scheduled_date, str):
+        try:
+            d = datetime.strptime(scheduled_date, "%Y-%m-%d").date()
+            if d.isoformat() != scheduled_date:
+                raise ValueError
+            iso_date = scheduled_date
+        except (ValueError, TypeError):
+            raise ValueError("Scheduled date must use YYYY-MM-DD format.")
+    elif isinstance(scheduled_date, date):
+        iso_date = scheduled_date.isoformat()
+    else:
+        raise ValueError("Scheduled date must use YYYY-MM-DD format.")
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ValueError(f"Task {task_id} does not exist.")
+
+            task = task_from_row(row)
+
+            if task.task_type != "one_time":
+                raise ValueError(
+                    f"Task {task_id} is of type '{task.task_type}', not 'one_time'."
+                )
+
+            # Prevent duplicate occurrences
+            existing = conn.execute(
+                "SELECT id, scheduled_date FROM task_occurrences WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+
+            if existing is not None:
+                raise ValueError(
+                    f"An occurrence already exists for task {task_id}."
+                )
+
+            end_time = calculate_end_time(
+                task.preferred_time,
+                task.estimated_minutes,
+            )
+
+            cursor = conn.execute(
+                """
+                INSERT INTO task_occurrences (
+                    task_id,
+                    scheduled_date,
+                    start_time,
+                    end_time,
+                    status
+                )
+                VALUES (?, ?, ?, ?, 'pending')
+                """,
+                (
+                    task_id,
+                    iso_date,
+                    task.preferred_time,
+                    end_time,
+                ),
+            )
+
+            occ_id = cursor.lastrowid
+
+            if task.start_date != iso_date:
+                conn.execute(
+                    "UPDATE tasks SET start_date = ? WHERE id = ?",
+                    (iso_date, task_id),
+                )
+
+            return occ_id
+    finally:
+        conn.close()
+
+
+def reschedule_one_time_occurrence(
+    occurrence_id: int,
+    new_date: date | str,
+    db_path=None,
+) -> None:
+    """Reschedule an existing pending one-time task occurrence to a new date.
+
+    Args:
+        occurrence_id: ID of the occurrence to reschedule.
+        new_date: New date as date object or ISO string (YYYY-MM-DD).
+        db_path: Optional SQLite database path.
+
+    Raises:
+        ValueError: If occurrence does not exist, is not pending, or is not a
+                    one-time task occurrence, or date format is invalid.
+    """
+    if isinstance(new_date, str):
+        try:
+            d = datetime.strptime(new_date, "%Y-%m-%d").date()
+            if d.isoformat() != new_date:
+                raise ValueError
+            iso_date = new_date
+        except (ValueError, TypeError):
+            raise ValueError("New date must use YYYY-MM-DD format.")
+    elif isinstance(new_date, date):
+        iso_date = new_date.isoformat()
+    else:
+        raise ValueError("New date must use YYYY-MM-DD format.")
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            row = conn.execute(
+                """
+                SELECT o.id, o.task_id, o.scheduled_date, o.status, t.task_type
+                FROM task_occurrences o
+                JOIN tasks t ON o.task_id = t.id
+                WHERE o.id = ?
+                """,
+                (occurrence_id,),
+            ).fetchone()
+
+            if row is None:
+                raise ValueError(f"Occurrence {occurrence_id} does not exist.")
+
+            if row["task_type"] != "one_time":
+                raise ValueError(
+                    f"Occurrence {occurrence_id} does not belong to a one-time task."
+                )
+
+            if row["status"] != "pending":
+                raise ValueError(
+                    f"Cannot reschedule a {row['status']} occurrence."
+                )
+
+            # Prevent duplicate occurrences for this task on the target date
+            dup = conn.execute(
+                """
+                SELECT id FROM task_occurrences
+                WHERE task_id = ? AND scheduled_date = ? AND id != ?
+                """,
+                (row["task_id"], iso_date, occurrence_id),
+            ).fetchone()
+            if dup is not None:
+                raise ValueError(
+                    f"An occurrence already exists on {iso_date} for task {row['task_id']}."
+                )
+
+            conn.execute(
+                """
+                UPDATE task_occurrences
+                SET scheduled_date = ?
+                WHERE id = ?
+                """,
+                (iso_date, occurrence_id),
+            )
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET start_date = ?
+                WHERE id = ?
+                """,
+                (iso_date, row["task_id"]),
+            )
+    finally:
+        conn.close()
+
+
+def reschedule_one_time_task(
+    task_id: int,
+    new_date: date | str,
+    db_path=None,
+) -> None:
+    """Reschedule a one-time task to a new date.
+
+    Args:
+        task_id: ID of the one-time task.
+        new_date: New date as date object or ISO string (YYYY-MM-DD).
+        db_path: Optional SQLite database path.
+
+    Raises:
+        ValueError: If task not found, not one-time, or occurrence is not pending.
+    """
+    conn = get_connection(db_path)
+    try:
+        task_row = conn.execute(
+            "SELECT id, task_type FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+
+        if task_row is None:
+            raise ValueError(f"Task {task_id} does not exist.")
+
+        if task_row["task_type"] != "one_time":
+            raise ValueError(f"Task {task_id} is not a one-time task.")
+
+        occ = conn.execute(
+            "SELECT id FROM task_occurrences WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if occ is None:
+        create_one_time_occurrence(task_id, new_date, db_path=db_path)
+    else:
+        reschedule_one_time_occurrence(occ["id"], new_date, db_path=db_path)
+
+
 def generate_occurrences(
     start_date: date,
     end_date: date,
     db_path=None,
 ) -> int:
-    """Generate recurring task occurrences for an inclusive date range.
+    """Generate task occurrences for an inclusive date range.
+
+    For recurring tasks, an occurrence is created on each day the task's
+    recurrence rule matches.  For one-time tasks whose ``start_date``
+    (i.e. scheduled date) falls inside the range, a single occurrence is
+    created on that date.
 
     Existing occurrences are preserved, including their completion status.
 
@@ -171,7 +467,6 @@ def generate_occurrences(
             SELECT *
             FROM tasks
             WHERE is_active = 1
-              AND task_type = 'recurring'
             ORDER BY id
             """
         ).fetchall()
@@ -182,38 +477,83 @@ def generate_occurrences(
 
         with conn:
             for task in tasks:
-                current_date = start_date
+                if task.task_type == "one_time":
+                    # One-time tasks store their scheduled date in
+                    # start_date.  Create a single occurrence if that
+                    # date falls inside the requested window.
+                    if task.start_date is None:
+                        continue
+                    scheduled = date.fromisoformat(task.start_date)
+                    if scheduled < start_date or scheduled > end_date:
+                        continue
 
-                while current_date <= end_date:
-                    if occurs_on_date(task, current_date):
-                        end_time = calculate_end_time(
+                    existing = conn.execute(
+                        "SELECT id FROM task_occurrences WHERE task_id = ?",
+                        (task.id,),
+                    ).fetchone()
+                    if existing is not None:
+                        continue
+
+                    end_time = calculate_end_time(
+                        task.preferred_time,
+                        task.estimated_minutes,
+                    )
+
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO task_occurrences (
+                            task_id,
+                            scheduled_date,
+                            start_time,
+                            end_time
+                        )
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(task_id, scheduled_date)
+                        DO NOTHING
+                        """,
+                        (
+                            task.id,
+                            scheduled.isoformat(),
                             task.preferred_time,
-                            task.estimated_minutes,
-                        )
+                            end_time,
+                        ),
+                    )
 
-                        cursor = conn.execute(
-                            """
-                            INSERT INTO task_occurrences (
-                                task_id,
-                                scheduled_date,
-                                start_time,
-                                end_time
-                            )
-                            VALUES (?, ?, ?, ?)
-                            ON CONFLICT(task_id, scheduled_date)
-                            DO NOTHING
-                            """,
-                            (
-                                task.id,
-                                current_date.isoformat(),
+                    inserted_count += cursor.rowcount
+
+                elif task.task_type == "recurring":
+                    current_date = start_date
+
+                    while current_date <= end_date:
+                        if occurs_on_date(task, current_date):
+                            end_time = calculate_end_time(
                                 task.preferred_time,
-                                end_time,
-                            ),
-                        )
+                                task.estimated_minutes,
+                            )
 
-                        inserted_count += cursor.rowcount
+                            cursor = conn.execute(
+                                """
+                                INSERT INTO task_occurrences (
+                                    task_id,
+                                    scheduled_date,
+                                    start_time,
+                                    end_time
+                                )
+                                VALUES (?, ?, ?, ?)
+                                ON CONFLICT(task_id, scheduled_date)
+                                DO NOTHING
+                                """,
+                                (
+                                    task.id,
+                                    current_date.isoformat(),
+                                    task.preferred_time,
+                                    end_time,
+                                ),
+                            )
 
-                    current_date += timedelta(days=1)
+                            inserted_count += cursor.rowcount
+
+                        current_date += timedelta(days=1)
 
         return inserted_count
 
@@ -239,6 +579,7 @@ def get_occurrences(
                 t.category,
                 t.priority,
                 t.estimated_minutes,
+                t.task_type,
                 o.scheduled_date,
                 o.start_time,
                 o.end_time,
