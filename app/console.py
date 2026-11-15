@@ -163,7 +163,14 @@ from datetime import date, datetime
 
 from app.database import initialize_database
 from app.models import TaskCreate
-from app.tasks import(create_task, get_task, list_tasks, update_task, archive_task,)
+from app.tasks import (
+    create_task,
+    get_task,
+    list_tasks,
+    update_task,
+    archive_task,
+    delete_task,
+)
 from app.recurrence import(generate_occurrences, get_occurrences,)
 from app.history import(complete_occurrence, skip_occurrence, get_task_history,)
 
@@ -279,6 +286,10 @@ def build_parser() -> argparse.ArgumentParser:
     archive_parser = subparsers.add_parser("archive", help="Archive a task without deleting its history")
     archive_parser.add_argument("task_id", type=positive_integer)
 
+    # delete
+    delete_parser = subparsers.add_parser("delete", help="Permanently delete a task")
+    delete_parser.add_argument("task_id", type=positive_integer)
+
     # generate
     generate_parser = subparsers.add_parser("generate", help="Generate recurring task occurrences")
     generate_parser.add_argument("--from", dest="start_date", type=validate_date, required=True)
@@ -390,6 +401,10 @@ def execute_command(args: argparse.Namespace) -> None:
     elif args.command == "archive":
         archive_task(args.task_id)
         print(f"Task {args.task_id} archived.")
+
+    elif args.command == "delete":
+        delete_task(args.task_id)
+        print(f"Task {args.task_id} permanently deleted.")
 
     elif args.command == "generate":
         count = generate_occurrences(

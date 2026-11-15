@@ -446,6 +446,18 @@ def test_console_update_recurring_task_date_range(db_path):
     assert bad_update.returncode != 0
 
 
+def test_console_delete_task(db_path):
+    initialize(db_path)
+    add_daily_task(db_path)
+
+    result = run_console(db_path, "delete", "1")
+    assert result.returncode == 0
+    assert "deleted" in result.stdout.lower()
+
+    show = run_console(db_path, "show", "1")
+    assert show.returncode != 0
+
+
 def test_help_command(db_path):
     result = run_console(db_path, "--help")
 

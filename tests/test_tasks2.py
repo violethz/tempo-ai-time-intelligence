@@ -13,6 +13,7 @@ from app.tasks import (
     list_tasks,
     update_task,
     archive_task,
+    delete_task,
 )
 
 
@@ -538,3 +539,63 @@ def test_database_constraints_still_apply(db_path):
                 )
     finally:
         conn.close()
+
+
+def test_delete_task_removes_task_and_cascades(db_path):
+    task = create_task(TaskCreate(title="To be deleted"), db_path=db_path)
+    other = create_task(TaskCreate(title="Unrelated task"), db_path=db_path)
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO task_occurrences (task_id, scheduled_date)
+                VALUES (?, ?)
+                """,
+                (task.id, "2026-11-15"),
+            )
+            occ_id = cursor.lastrowid
+            conn.execute(
+                """
+                INSERT INTO task_history (occurrence_id, actual_minutes, notes)
+                VALUES (?, ?, ?)
+                """,
+                (occ_id, 45, "Session finished"),
+            )
+
+            # Also create occurrence for the other task
+            conn.execute(
+                """
+                INSERT INTO task_occurrences (task_id, scheduled_date)
+                VALUES (?, ?)
+                """,
+                (other.id, "2026-11-15"),
+            )
+    finally:
+        conn.close()
+
+    delete_task(task.id, db_path=db_path)
+
+    assert get_task(task.id, db_path=db_path) is None
+
+    conn = get_connection(db_path)
+    try:
+        # Occurrences and history for deleted task must be removed by FK cascade
+        occ = conn.execute("SELECT * FROM task_occurrences WHERE id = ?", (occ_id,)).fetchone()
+        hist = conn.execute("SELECT * FROM task_history WHERE occurrence_id = ?", (occ_id,)).fetchone()
+        assert occ is None
+        assert hist is None
+
+        # Other task and its occurrences must remain untouched
+        other_retrieved = get_task(other.id, db_path=db_path)
+        assert other_retrieved is not None
+        other_occ = conn.execute("SELECT * FROM task_occurrences WHERE task_id = ?", (other.id,)).fetchall()
+        assert len(other_occ) == 1
+    finally:
+        conn.close()
+
+
+def test_delete_nonexistent_task_raises_error(db_path):
+    with pytest.raises(ValueError, match="does not exist"):
+        delete_task(9999, db_path=db_path)

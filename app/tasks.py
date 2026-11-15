@@ -343,5 +343,36 @@ def archive_task(
                     f"Task {task_id} does not exist."
                 )
 
+        task = get_task(task_id, db_path)
+        if task:
+            reconcile_task_occurrences(task, db_path)
+
+    finally:
+        conn.close()
+
+
+def delete_task(
+    task_id: int,
+    db_path=None,
+) -> None:
+    """Permanently delete a task, its occurrences, and history."""
+
+    conn = get_connection(db_path)
+
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM tasks
+                WHERE id = ?
+                """,
+                (task_id,),
+            )
+
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    f"Task {task_id} does not exist."
+                )
+
     finally:
         conn.close()
