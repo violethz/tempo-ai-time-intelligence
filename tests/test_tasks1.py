@@ -219,3 +219,89 @@ def test_validation_rules():
     # Invalid deadline format
     with pytest.raises(ValueError, match="Deadline must be a valid ISO date or datetime"):
         validate_task(TaskCreate(title="Task", deadline="11-10-2026"))
+
+    # Valid start and end dates
+    validate_task(
+        TaskCreate(
+            title="Valid dates",
+            task_type="recurring",
+            recurrence_rule="daily",
+            start_date="2026-11-01",
+            end_date="2026-11-30",
+        )
+    )
+
+    # Valid start date without end date
+    validate_task(
+        TaskCreate(
+            title="No end date",
+            task_type="recurring",
+            recurrence_rule="daily",
+            start_date="2026-11-01",
+            end_date=None,
+        )
+    )
+
+    # Existing task without any date ranges
+    validate_task(
+        TaskCreate(
+            title="No dates",
+            task_type="recurring",
+            recurrence_rule="daily",
+            start_date=None,
+            end_date=None,
+        )
+    )
+
+    # Invalid start date format
+    with pytest.raises(ValueError, match="Start date must use YYYY-MM-DD format"):
+        validate_task(TaskCreate(title="Task", start_date="2026-1-1"))
+    with pytest.raises(ValueError, match="Start date must use YYYY-MM-DD format"):
+        validate_task(TaskCreate(title="Task", start_date="11-01-2026"))
+    with pytest.raises(ValueError, match="Start date must use YYYY-MM-DD format"):
+        validate_task(TaskCreate(title="Task", start_date="2026-02-30"))
+
+    # Invalid end date format
+    with pytest.raises(ValueError, match="End date must use YYYY-MM-DD format"):
+        validate_task(TaskCreate(title="Task", end_date="not-a-date"))
+
+    # End date before start date
+    with pytest.raises(ValueError, match="End date cannot be earlier than start date"):
+        validate_task(
+            TaskCreate(
+                title="Task",
+                start_date="2026-11-15",
+                end_date="2026-11-10",
+            )
+        )
+
+
+def test_create_and_update_task_with_date_range(db_path):
+    task = create_task(
+        TaskCreate(
+            title="Drum Class",
+            task_type="recurring",
+            recurrence_rule="weekly",
+            recurrence_weekday=2,
+            start_date="2026-11-11",
+            end_date="2026-12-02",
+        ),
+        db_path=db_path,
+    )
+    assert task.start_date == "2026-11-11"
+    assert task.end_date == "2026-12-02"
+
+    updated = update_task(
+        task.id,
+        {"end_date": "2026-12-16"},
+        db_path=db_path,
+    )
+    assert updated.end_date == "2026-12-16"
+
+    # Cannot update end_date earlier than start_date
+    with pytest.raises(ValueError, match="End date cannot be earlier than start date"):
+        update_task(
+            task.id,
+            {"end_date": "2026-11-01"},
+            db_path=db_path,
+        )

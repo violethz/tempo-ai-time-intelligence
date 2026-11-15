@@ -369,6 +369,9 @@ def test_history_command(db_path):
         ("add", "--title", "Invalid", "--duration", "-5"),
         ("add", "--title", "Invalid", "--time", "25:00"),
         ("add", "--title", "Invalid", "--type", "recurring"),
+        ("add", "--title", "Bad dates", "--type", "recurring", "--repeat", "daily", "--start-date", "2026-11-20", "--end-date", "2026-11-10"),
+        ("add", "--title", "Bad start", "--type", "recurring", "--repeat", "daily", "--start-date", "invalid"),
+        ("add", "--title", "Bad end", "--type", "recurring", "--repeat", "daily", "--end-date", "2026-13-40"),
         ("list", "--date", "2026-13-40"),
         ("generate", "--from", "2026-11-22", "--to", "2026-11-16"),
         ("show", "9999"),
@@ -382,6 +385,65 @@ def test_invalid_commands(db_path, arguments):
     result = run_console(db_path, *arguments)
 
     assert result.returncode != 0
+
+
+def test_console_add_recurring_task_with_date_range(db_path):
+    initialize(db_path)
+
+    result = run_console(
+        db_path,
+        "add",
+        "--title", "Drum class",
+        "--type", "recurring",
+        "--repeat", "weekly",
+        "--weekday", "2",
+        "--start-date", "2026-11-11",
+        "--end-date", "2026-12-02",
+    )
+
+    assert result.returncode == 0
+    assert "Task created" in result.stdout
+
+    show_result = run_console(db_path, "show", "1")
+    assert show_result.returncode == 0
+    assert "start_date: 2026-11-11" in show_result.stdout
+    assert "end_date: 2026-12-02" in show_result.stdout
+
+
+def test_console_update_recurring_task_date_range(db_path):
+    initialize(db_path)
+
+    run_console(
+        db_path,
+        "add",
+        "--title", "Drum class",
+        "--type", "recurring",
+        "--repeat", "weekly",
+        "--weekday", "2",
+        "--start-date", "2026-11-11",
+        "--end-date", "2026-12-02",
+    )
+
+    update_result = run_console(
+        db_path,
+        "update",
+        "1",
+        "--end-date", "2026-12-16",
+    )
+    assert update_result.returncode == 0
+    assert "Task updated" in update_result.stdout
+
+    show_result = run_console(db_path, "show", "1")
+    assert "end_date: 2026-12-16" in show_result.stdout
+
+    # Reject update where end-date is earlier than start-date
+    bad_update = run_console(
+        db_path,
+        "update",
+        "1",
+        "--end-date", "2026-11-01",
+    )
+    assert bad_update.returncode != 0
 
 
 def test_help_command(db_path):
