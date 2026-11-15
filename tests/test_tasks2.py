@@ -447,21 +447,24 @@ def test_archive_nonexistent_task(db_path):
 def test_archive_preserves_occurrences_and_history(
     sample_task, db_path
 ):
+    """Archiving sets is_active=0 and removes pending occurrences,
+    but completed/skipped occurrences and their history are preserved."""
     conn = get_connection(db_path)
 
     try:
         with conn:
+            # Insert a COMPLETED occurrence (should be preserved)
             cursor = conn.execute(
                 """
                 INSERT INTO task_occurrences (
-                    task_id, scheduled_date
+                    task_id, scheduled_date, status
                 )
-                VALUES (?, ?)
+                VALUES (?, ?, 'completed')
                 """,
                 (sample_task.id, "2026-11-11"),
             )
 
-            occurrence_id = cursor.lastrowid
+            completed_occ_id = cursor.lastrowid
 
             conn.execute(
                 """
@@ -470,8 +473,21 @@ def test_archive_preserves_occurrences_and_history(
                 )
                 VALUES (?, ?)
                 """,
-                (occurrence_id, 90),
+                (completed_occ_id, 90),
             )
+
+            # Insert a PENDING occurrence (should be removed by reconciliation)
+            cursor2 = conn.execute(
+                """
+                INSERT INTO task_occurrences (
+                    task_id, scheduled_date, status
+                )
+                VALUES (?, ?, 'pending')
+                """,
+                (sample_task.id, "2026-11-12"),
+            )
+
+            pending_occ_id = cursor2.lastrowid
     finally:
         conn.close()
 
@@ -480,12 +496,13 @@ def test_archive_preserves_occurrences_and_history(
     conn = get_connection(db_path)
 
     try:
+        # Completed occurrence and its history are preserved
         occurrence = conn.execute(
             """
             SELECT * FROM task_occurrences
             WHERE id = ?
             """,
-            (occurrence_id,),
+            (completed_occ_id,),
         ).fetchone()
 
         history = conn.execute(
@@ -493,12 +510,32 @@ def test_archive_preserves_occurrences_and_history(
             SELECT * FROM task_history
             WHERE occurrence_id = ?
             """,
-            (occurrence_id,),
+            (completed_occ_id,),
         ).fetchone()
 
         assert occurrence is not None
+        assert occurrence["status"] == "completed"
         assert history is not None
         assert history["actual_minutes"] == 90
+
+        # Pending occurrence was removed by reconciliation
+        pending_occ = conn.execute(
+            """
+            SELECT * FROM task_occurrences
+            WHERE id = ?
+            """,
+            (pending_occ_id,),
+        ).fetchone()
+
+        assert pending_occ is None
+
+        # Task is archived (is_active = 0)
+        task = conn.execute(
+            "SELECT is_active FROM tasks WHERE id = ?",
+            (sample_task.id,),
+        ).fetchone()
+
+        assert task["is_active"] == 0
     finally:
         conn.close()
 

@@ -37,43 +37,94 @@ def occurs_on_date(task: Task, target_date: date) -> bool:
 
 
 def reconcile_task_occurrences(task: Task, db_path=None) -> int:
-    """Safely remove pending occurrences that fall outside a recurring task's date range.
+    """Safely reconcile occurrences after a task's schedule or properties are updated.
 
-    Preserves completed occurrences, skipped occurrences, and task history.
+    - Removes pending occurrences that no longer match the updated recurrence rule,
+      weekday, date range, or active state.
+    - Updates planned start_time and end_time for remaining pending occurrences if
+      preferred_time or estimated duration changed.
+    - Generates new matching occurrences within the previously scheduled window.
+    - Preserves all completed and skipped occurrences and their history.
 
     Returns:
         Number of removed pending occurrences.
     """
-    if task.task_type != "recurring":
-        return 0
-
     conn = get_connection(db_path)
     try:
         deleted_count = 0
         with conn:
-            if task.start_date is not None:
-                cursor = conn.execute(
-                    """
-                    DELETE FROM task_occurrences
-                    WHERE task_id = ?
-                      AND scheduled_date < ?
-                      AND status = 'pending'
-                    """,
-                    (task.id, task.start_date),
-                )
-                deleted_count += cursor.rowcount
+            rows = conn.execute(
+                """
+                SELECT id, scheduled_date, status
+                FROM task_occurrences
+                WHERE task_id = ?
+                ORDER BY scheduled_date
+                """,
+                (task.id,),
+            ).fetchall()
 
-            if task.end_date is not None:
-                cursor = conn.execute(
-                    """
-                    DELETE FROM task_occurrences
-                    WHERE task_id = ?
-                      AND scheduled_date > ?
-                      AND status = 'pending'
-                    """,
-                    (task.id, task.end_date),
-                )
-                deleted_count += cursor.rowcount
+            if not rows:
+                return 0
+
+            pending_dates = []
+            max_date = None
+
+            for row in rows:
+                d = date.fromisoformat(row["scheduled_date"])
+                if max_date is None or d > max_date:
+                    max_date = d
+
+                if row["status"] == "pending":
+                    pending_dates.append(d)
+                    if not occurs_on_date(task, d):
+                        conn.execute(
+                            "DELETE FROM task_occurrences WHERE id = ?",
+                            (row["id"],),
+                        )
+                        deleted_count += 1
+                    else:
+                        end_time = calculate_end_time(
+                            task.preferred_time,
+                            task.estimated_minutes,
+                        )
+                        conn.execute(
+                            """
+                            UPDATE task_occurrences
+                            SET start_time = ?, end_time = ?
+                            WHERE id = ?
+                            """,
+                            (task.preferred_time, end_time, row["id"]),
+                        )
+
+            if task.is_active and task.task_type == "recurring" and pending_dates and max_date:
+                min_pending_date = min(pending_dates)
+                current_date = min_pending_date
+                while current_date <= max_date:
+                    if occurs_on_date(task, current_date):
+                        end_time = calculate_end_time(
+                            task.preferred_time,
+                            task.estimated_minutes,
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO task_occurrences (
+                                task_id,
+                                scheduled_date,
+                                start_time,
+                                end_time
+                            )
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(task_id, scheduled_date)
+                            DO NOTHING
+                            """,
+                            (
+                                task.id,
+                                current_date.isoformat(),
+                                task.preferred_time,
+                                end_time,
+                            ),
+                        )
+                    current_date += timedelta(days=1)
 
         return deleted_count
     finally:
@@ -196,7 +247,8 @@ def get_occurrences(
             FROM task_occurrences AS o
             JOIN tasks AS t
                 ON o.task_id = t.id
-            WHERE o.scheduled_date = ?
+            WHERE o.scheduled_date = ? 
+              AND t.is_active = 1
             ORDER BY
                 o.start_time IS NULL,
                 o.start_time,
