@@ -35,6 +35,9 @@ python -m app.console add --title "Read news" --type recurring --repeat weekdays
 # Add a weekly recurring task (Wednesday = 2):
 python -m app.console add --title "Drum practice" --type recurring --repeat weekly --weekday 2 --time 18:00 --duration 60
 
+# Add a recurring task with date range:
+python -m app.console add --title "Drum class" --type recurring --repeat weekly --weekday 2 --start-date 2026-11-11 --end-date 2026-12-02
+
 Available priorities: low, medium, high
 Available task types: one_time, recurring
 Available recurrence rules: none, daily, weekdays, weekly
@@ -242,6 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--weekday", type=int, choices=range(7), help="Weekly recurrence: 0=Monday, 6=Sunday")
     add_parser.add_argument("--time", type=validate_time, help="Preferred start time (HH:MM)")
     add_parser.add_argument("--deadline", type=validate_date, help="Task deadline (YYYY-MM-DD)")
+    add_parser.add_argument("--start-date", type=validate_date, help="Recurrence start date (YYYY-MM-DD)")
+    add_parser.add_argument("--end-date", type=validate_date, help="Recurrence end date (YYYY-MM-DD)")
 
     # list
     list_parser = subparsers.add_parser("list", help="List tasks or scheduled occurrences")
@@ -267,6 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument("--weekday", type=int, choices=range(7))
     update_parser.add_argument("--time", type=validate_time)
     update_parser.add_argument("--deadline", type=validate_date)
+    update_parser.add_argument("--start-date", type=validate_date, help="Recurrence start date (YYYY-MM-DD)")
+    update_parser.add_argument("--end-date", type=validate_date, help="Recurrence end date (YYYY-MM-DD)")
 
     # archive
     archive_parser = subparsers.add_parser("archive", help="Archive a task without deleting its history")
@@ -312,7 +319,11 @@ def execute_command(args: argparse.Namespace) -> None:
                 recurrence_rule=args.repeat,
                 recurrence_weekday=args.weekday,
                 preferred_time=args.time,
-                deadline=(args.deadline.isoformat() if args.deadline else None),))
+                deadline=(args.deadline.isoformat() if args.deadline else None),
+                start_date=(args.start_date.isoformat() if args.start_date else None),
+                end_date=(args.end_date.isoformat() if args.end_date else None),
+            )
+        )
         print(f"Task created: [{task.id}] {task.title}")
 
     elif args.command == "list":
@@ -363,12 +374,14 @@ def execute_command(args: argparse.Namespace) -> None:
             "weekday": "recurrence_weekday",
             "time": "preferred_time",
             "deadline": "deadline",
+            "start_date": "start_date",
+            "end_date": "end_date",
         }
         changes = {}
         for argument, field in field_mapping.items():
             value = getattr(args, argument)
             if value is not None:
-                if argument == "deadline":
+                if argument in ("deadline", "start_date", "end_date"):
                     value = value.isoformat()
                 changes[field] = value
         task = update_task(args.task_id, changes)
