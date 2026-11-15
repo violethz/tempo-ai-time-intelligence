@@ -6,6 +6,7 @@ from datetime import date, datetime
 
 from app.database import get_connection
 from app.models import Task, TaskCreate, task_from_row
+from app.recurrence import reconcile_task_occurrences
 
 
 PRIORITIES = {"low", "medium", "high"}
@@ -23,7 +24,22 @@ EDITABLE_FIELDS = {
     "recurrence_weekday",
     "preferred_time",
     "deadline",
+    "start_date",
+    "end_date",
 }
+
+
+def _validate_iso_date(value: str, field_name: str) -> date:
+    """Validate that value is a string with exact YYYY-MM-DD format."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d").date()
+        if parsed.isoformat() != value:
+            raise ValueError
+        return parsed
+    except (ValueError, TypeError):
+        raise ValueError(f"{field_name} must use YYYY-MM-DD format.") from None
 
 
 def validate_task(data: TaskCreate) -> None:
@@ -106,6 +122,18 @@ def validate_task(data: TaskCreate) -> None:
                 "Deadline must be a valid ISO date or datetime."
             ) from None
 
+    start_d = None
+    end_d = None
+
+    if data.start_date is not None:
+        start_d = _validate_iso_date(data.start_date, "Start date")
+
+    if data.end_date is not None:
+        end_d = _validate_iso_date(data.end_date, "End date")
+
+    if start_d is not None and end_d is not None and end_d < start_d:
+        raise ValueError("End date cannot be earlier than start date.")
+
 
 def get_task(
     task_id: int,
@@ -154,9 +182,11 @@ def create_task(
                     recurrence_rule,
                     recurrence_weekday,
                     preferred_time,
-                    deadline
+                    deadline,
+                    start_date,
+                    end_date
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.title.strip(),
@@ -169,6 +199,8 @@ def create_task(
                     data.recurrence_weekday,
                     data.preferred_time,
                     data.deadline,
+                    data.start_date,
+                    data.end_date,
                 ),
             )
 
@@ -277,7 +309,11 @@ def update_task(
                 values,
             )
 
-        return get_task(task_id, db_path)
+        updated_task = get_task(task_id, db_path)
+        if updated_task and updated_task.task_type == "recurring":
+            reconcile_task_occurrences(updated_task, db_path)
+
+        return updated_task
 
     finally:
         conn.close()

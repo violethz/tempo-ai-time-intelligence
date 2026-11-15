@@ -14,6 +14,16 @@ def occurs_on_date(task: Task, target_date: date) -> bool:
     if not task.is_active or task.task_type != "recurring":
         return False
 
+    if task.start_date is not None:
+        start_d = date.fromisoformat(task.start_date)
+        if target_date < start_d:
+            return False
+
+    if task.end_date is not None:
+        end_d = date.fromisoformat(task.end_date)
+        if target_date > end_d:
+            return False
+
     if task.recurrence_rule == "daily":
         return True
 
@@ -24,6 +34,50 @@ def occurs_on_date(task: Task, target_date: date) -> bool:
         return target_date.weekday() == task.recurrence_weekday
 
     return False
+
+
+def reconcile_task_occurrences(task: Task, db_path=None) -> int:
+    """Safely remove pending occurrences that fall outside a recurring task's date range.
+
+    Preserves completed occurrences, skipped occurrences, and task history.
+
+    Returns:
+        Number of removed pending occurrences.
+    """
+    if task.task_type != "recurring":
+        return 0
+
+    conn = get_connection(db_path)
+    try:
+        deleted_count = 0
+        with conn:
+            if task.start_date is not None:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM task_occurrences
+                    WHERE task_id = ?
+                      AND scheduled_date < ?
+                      AND status = 'pending'
+                    """,
+                    (task.id, task.start_date),
+                )
+                deleted_count += cursor.rowcount
+
+            if task.end_date is not None:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM task_occurrences
+                    WHERE task_id = ?
+                      AND scheduled_date > ?
+                      AND status = 'pending'
+                    """,
+                    (task.id, task.end_date),
+                )
+                deleted_count += cursor.rowcount
+
+        return deleted_count
+    finally:
+        conn.close()
 
 
 def calculate_end_time(
