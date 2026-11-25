@@ -553,12 +553,8 @@ def render_occurrence_card(occurrence):
         title = f"~~{title}~~"
 
     # Time range display (Ex02)
-    start_t = occurrence["start_time"]
-    end_t = occurrence.get("end_time") if hasattr(occurrence, "__getitem__") else None
-    try:
-        end_t = occurrence["end_time"]
-    except (KeyError, TypeError):
-        end_t = None
+    start_t = get_field(occurrence, "start_time")
+    end_t = get_field(occurrence, "end_time")
 
     time_range = format_time_range(start_t, end_t)
 
