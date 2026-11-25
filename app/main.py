@@ -6,12 +6,17 @@ Run with:
 import streamlit as st
 from datetime import date, time
 
-from app.history import complete_occurrence, skip_occurrence
+from app.history import complete_occurrence, reopen_occurrence, skip_occurrence
 from app.models import TaskCreate
 from app.recurrence import generate_occurrences, get_occurrences
+from app.scheduling import (
+    compute_daily_metrics,
+    detect_conflicts,
+    reschedule_occurrence,
+)
 from app.tasks import create_task, archive_task, delete_task, get_task, update_task
 
-st.set_page_config(page_title="Tempo — Personal AI Time Manager", layout="wide")
+st.set_page_config(page_title="Tempo - Personal AI Time Manager", layout="wide")
 
 st.title("Tempo")
 st.caption("Your personal AI time manager")
@@ -29,16 +34,60 @@ progress = (completed_tasks / total_tasks * 100) if total_tasks else 0
 
 st.subheader(f"Schedule for {selected_date:%A, %B %d, %Y}")
 
-col1, col2, col3 = st.columns(3)
-col1.metric("Total tasks", total_tasks)
-col2.metric("Completed", completed_tasks)
-col3.metric("Progress", f"{progress:.0f}%")
+# ---------------------------------------------------------------------------
+# Daily planning metrics  (Ex05)
+# ---------------------------------------------------------------------------
+
+metrics = compute_daily_metrics(selected_date)
+
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Total tasks", metrics.total_tasks)
+col2.metric("Completed", metrics.completed_tasks)
+col3.metric("Progress", f"{metrics.completion_pct:.0f}%")
+col4.metric("Remaining", f"{metrics.remaining_planned_minutes} min")
+
+col5, col6, col7 = st.columns(3)
+col5.metric("Planned time", f"{metrics.total_planned_minutes} min")
+col6.metric("Conflicts", metrics.conflict_count)
+col7.metric("Unscheduled", metrics.unscheduled_count)
+
+# Conflict banner
+conflicts = detect_conflicts(selected_date)
+if conflicts:
+    conflict_lines = []
+    for a, b in conflicts:
+        conflict_lines.append(
+            f"**{a['title']}** ({a['start_time']}–{a['end_time']}) "
+            f"overlaps with **{b['title']}** ({b['start_time']}–{b['end_time']})"
+        )
+    st.warning(
+        "⚠️ **Schedule conflicts detected** — review and adjust if needed:\n\n"
+        + "\n\n".join(f"- {line}" for line in conflict_lines)
+    )
+    with st.expander("Acknowledge conflicts"):
+        st.info(
+            "These conflicts are shown for your review. "
+            "You can intentionally keep overlapping tasks (e.g. background listening "
+            "while working) by dismissing this notice."
+        )
+        if st.button("I've reviewed the conflicts"):
+            st.success("Conflicts acknowledged. Your schedule remains unchanged.")
 
 
 WEEKDAY_NAMES = [
     "Monday", "Tuesday", "Wednesday", "Thursday",
     "Friday", "Saturday", "Sunday",
 ]
+
+
+def format_time_range(start, end):
+    """Return 'HH:MM–HH:MM' or just 'HH:MM' if no end, or '' if neither."""
+    if not start:
+        return ""
+    start_str = str(start)[:5]
+    if end:
+        return f"{start_str}–{str(end)[:5]}"
+    return start_str
 
 
 def format_start_time(value):
@@ -250,6 +299,69 @@ def edit_task_dialog(task_id):
         st.rerun()
 
 
+@st.dialog("Reschedule occurrence")
+def reschedule_occurrence_dialog(occurrence_id, task_title, current_date,
+                                  current_start, current_duration):
+    """Allow the user to move a single occurrence to a new date/time."""
+    st.caption(f"Rescheduling: {task_title}")
+    st.info(
+        "Changes apply only to **this occurrence**. "
+        "The recurring series is not affected."
+    )
+
+    # Date
+    default_date = (
+        date.fromisoformat(current_date) if current_date else date.today()
+    )
+    new_date = st.date_input("Date", value=default_date, key=f"rs_date_{occurrence_id}")
+
+    # Start time
+    has_time = st.checkbox(
+        "Set a start time",
+        value=current_start is not None,
+        key=f"rs_has_time_{occurrence_id}",
+    )
+    new_start = None
+    if has_time:
+        default_start = time(9, 0)
+        if current_start:
+            parts = str(current_start)[:5].split(":")
+            default_start = time(int(parts[0]), int(parts[1]))
+        new_start = st.time_input(
+            "Start time",
+            value=default_start,
+            key=f"rs_start_{occurrence_id}",
+        )
+
+    # Duration
+    new_duration = st.number_input(
+        "Duration (minutes)",
+        min_value=1,
+        max_value=1440,
+        value=current_duration or 30,
+        step=5,
+        key=f"rs_duration_{occurrence_id}",
+    )
+
+    save_col, cancel_col = st.columns(2)
+    if save_col.button("Save", type="primary", use_container_width=True):
+        try:
+            reschedule_occurrence(
+                occurrence_id,
+                new_date=new_date.isoformat(),
+                new_start_time=new_start.strftime("%H:%M") if new_start else None,
+                new_duration_minutes=int(new_duration),
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state["occurrence_rescheduled"] = True
+            st.rerun()
+
+    if cancel_col.button("Cancel", use_container_width=True):
+        st.rerun()
+
+
 @st.dialog("Delete task?")
 def confirm_delete_task(task_id, task_title):
     """Permanently delete a task, its occurrences, and history."""
@@ -327,115 +439,257 @@ if st.session_state.pop("task_deleted", False):
 if st.session_state.pop("task_archived", False):
     st.success("Task archived successfully.")
 
+if st.session_state.pop("occurrence_rescheduled", False):
+    st.success("Occurrence rescheduled successfully.")
+
 
 # ---------------------------------------------------------------------------
-# Daily schedule
+# Daily schedule (Ex02 – timeline)
 # ---------------------------------------------------------------------------
+
+# Card styling: pill buttons, green Complete, red-outlined Delete, and a
+# right-aligned status badge. Scoped to the schedule cards via their keys.
+st.markdown(
+    """
+    <style>
+    [class*="st-key-card_"] button {
+        border-radius: 999px; font-weight: 600; white-space: nowrap;
+    }
+    [class*="st-key-card_"] button p { white-space: nowrap; }
+
+    /* Action row: one flex row, buttons keep a fixed size and wrap as a
+       whole when the page gets narrow. */
+    [class*="st-key-actions_"] {
+        flex-direction: row !important;
+        flex-wrap: wrap !important;
+        gap: 0.5rem !important;
+    }
+    [class*="st-key-actions_"] > div {
+        width: auto !important;
+        flex: 0 0 auto !important;
+    }
+    [class*="st-key-actions_"] > [class*="st-key-complete_"],
+    [class*="st-key-actions_"] > [class*="st-key-completed_"] { width: 9rem !important; }
+    [class*="st-key-actions_"] > [class*="st-key-skip_"],
+    [class*="st-key-actions_"] > [class*="st-key-skipped_"]  { width: 7rem !important; }
+    [class*="st-key-actions_"] > [class*="st-key-edit_"]     { width: 6rem !important; }
+    [class*="st-key-actions_"] > [class*="st-key-reschedule_"] { width: 9.5rem !important; }
+    [class*="st-key-actions_"] > [class*="st-key-delete_"]   { width: 6.75rem !important; }
+    [class*="st-key-actions_"] > [class*="st-key-archive_"]  { width: 7.5rem !important; }
+
+    /* Green only once the occurrence is completed ("completed_" key). */
+    [class*="st-key-card_"] [class*="st-key-completed_"] button {
+        background-color: #16a34a; border-color: #16a34a; color: #ffffff;
+    }
+    [class*="st-key-card_"] [class*="st-key-completed_"] button p { color: #ffffff; }
+    [class*="st-key-card_"] [class*="st-key-completed_"] button:hover {
+        background-color: #15803d; border-color: #15803d; color: #ffffff;
+    }
+
+    /* Orange only once the occurrence is skipped ("skipped_" key). */
+    [class*="st-key-card_"] [class*="st-key-skipped_"] button {
+        background-color: #f59e0b; border-color: #f59e0b; color: #1f1300;
+    }
+    [class*="st-key-card_"] [class*="st-key-skipped_"] button p { color: #1f1300; }
+    [class*="st-key-card_"] [class*="st-key-skipped_"] button:hover {
+        background-color: #d97706; border-color: #d97706; color: #1f1300;
+    }
+
+    [class*="st-key-card_"] [class*="st-key-delete_"] button {
+        background-color: transparent; border-color: #ef4444; color: #ef4444;
+    }
+    [class*="st-key-card_"] [class*="st-key-delete_"] button p { color: #ef4444; }
+    [class*="st-key-card_"] [class*="st-key-delete_"] button:hover {
+        background-color: rgba(239, 68, 68, 0.12);
+        border-color: #ef4444; color: #ef4444;
+    }
+
+    [class*="st-key-badge_"] { display: flex; justify-content: flex-end; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+STATUS_BADGES = {
+    "pending": ":gray-badge[Pending]",
+    "completed": ":green-badge[Completed]",
+    "skipped": ":orange-badge[Skipped]",
+}
+
+PRIORITY_ICONS = {
+    "high": "🔴",
+    "medium": "🟡",
+    "low": "🟢",
+}
+
+
+def get_field(row, key, default=None):
+    """Read an optional field from an occurrence row, tolerating its absence."""
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def run_status_action(action, occurrence_id):
+    """Complete or skip one occurrence, then refresh the dashboard."""
+    try:
+        action(occurrence_id)
+    except ValueError as exc:
+        st.error(str(exc))
+    else:
+        st.rerun()
+
+
+def render_occurrence_card(occurrence):
+    """Render one task occurrence card in the daily timeline."""
+    occ_id = occurrence["id"]
+    task_id = occurrence["task_id"]
+    status = occurrence["status"]
+
+    title = occurrence["title"]
+    if status == "completed":
+        title = f"~~{title}~~"
+
+    # Time range display (Ex02)
+    start_t = occurrence["start_time"]
+    end_t = occurrence.get("end_time") if hasattr(occurrence, "__getitem__") else None
+    try:
+        end_t = occurrence["end_time"]
+    except (KeyError, TypeError):
+        end_t = None
+
+    time_range = format_time_range(start_t, end_t)
+
+    # Meta line: time range · duration · category · priority
+    meta = []
+    if time_range:
+        meta.append(time_range)
+    minutes = get_field(occurrence, "estimated_minutes")
+    if minutes:
+        meta.append(f"{minutes} min")
+    category = get_field(occurrence, "category")
+    if category:
+        meta.append(category)
+    priority = str(occurrence["priority"])
+    icon = PRIORITY_ICONS.get(priority, "")
+    meta.append(f"{icon} {priority.capitalize()} priority")
+    if get_field(occurrence, "task_type") == "recurring":
+        meta.append("Recurring")
+
+    with st.container(border=True, key=f"card_{occ_id}"):
+        info_col, badge_col = st.columns([5, 1])
+
+        with info_col:
+            st.markdown(f"**{title}**")
+            st.caption(" · ".join(meta))
+
+        with badge_col:
+            with st.container(key=f"badge_{occ_id}"):
+                st.markdown(
+                    STATUS_BADGES.get(
+                        status, f":gray-badge[{str(status).capitalize()}]"
+                    )
+                )
+
+        with st.container(key=f"actions_{occ_id}"):
+            if status == "completed":
+                if st.button(
+                    "Completed",
+                    key=f"completed_{occ_id}",
+                    type="primary",
+                    icon=":material/check:",
+                    use_container_width=True,
+                ):
+                    run_status_action(reopen_occurrence, occ_id)
+            else:
+                if st.button(
+                    "Complete",
+                    key=f"complete_{occ_id}",
+                    disabled=(status != "pending"),
+                    use_container_width=True,
+                ):
+                    run_status_action(complete_occurrence, occ_id)
+
+            if status == "skipped":
+                if st.button(
+                    "Skipped",
+                    key=f"skipped_{occ_id}",
+                    type="primary",
+                    icon=":material/skip_next:",
+                    use_container_width=True,
+                ):
+                    run_status_action(reopen_occurrence, occ_id)
+            else:
+                if st.button(
+                    "Skip",
+                    key=f"skip_{occ_id}",
+                    disabled=(status != "pending"),
+                    use_container_width=True,
+                ):
+                    run_status_action(skip_occurrence, occ_id)
+
+            if st.button(
+                "Edit",
+                key=f"edit_{occ_id}",
+                icon=":material/edit:",
+                use_container_width=True,
+            ):
+                edit_task_dialog(task_id)
+
+            # Reschedule button (Ex03) — only for pending occurrences
+            if status == "pending":
+                if st.button(
+                    "Reschedule",
+                    key=f"reschedule_{occ_id}",
+                    icon=":material/schedule:",
+                    use_container_width=True,
+                ):
+                    reschedule_occurrence_dialog(
+                        occurrence_id=occ_id,
+                        task_title=occurrence["title"],
+                        current_date=occurrence["scheduled_date"],
+                        current_start=occurrence["start_time"],
+                        current_duration=get_field(occurrence, "estimated_minutes") or 30,
+                    )
+
+            if st.button(
+                "Delete",
+                key=f"delete_{occ_id}",
+                icon=":material/delete:",
+                use_container_width=True,
+            ):
+                confirm_delete_task(task_id, occurrence["title"])
+
+            if st.button(
+                "Archive",
+                key=f"archive_{occ_id}",
+                icon=":material/inventory_2:",
+                use_container_width=True,
+            ):
+                confirm_archive_task(task_id, occurrence["title"])
+
+
+# Separate scheduled and unscheduled tasks (Ex02)
+scheduled = [o for o in occurrences if o["start_time"]]
+unscheduled = [o for o in occurrences if not o["start_time"]]
 
 st.subheader("Daily schedule")
 
 if not occurrences:
     st.info("No tasks scheduled for this date.")
 else:
-    st.caption(f"{total_tasks} task{'s' if total_tasks != 1 else ''}")
+    if scheduled:
+        st.caption(f"⏰ **Timeline** — {len(scheduled)} scheduled task{'s' if len(scheduled) != 1 else ''}")
+        for occurrence in scheduled:
+            render_occurrence_card(occurrence)
 
-    # get_occurrences() already returns occurrences ordered by start time.
-    for occurrence in occurrences:
-        is_completed = occurrence["status"] == "completed"
-        title = (
-            f"~~{occurrence['title']}~~"
-            if is_completed
-            else occurrence["title"]
-        )
-
-        with st.container(border=True):
-            time_col, title_col, priority_col, status_col, action_col = (
-                st.columns([1, 3, 1, 1, 3])
-            )
-
-            time_col.write(
-                format_start_time(occurrence["start_time"])
-            )
-            title_col.write(title)
-            priority_col.caption(occurrence["priority"])
-            status_col.caption(occurrence["status"])
-
-            with action_col:
-                if occurrence["status"] == "pending":
-                    btn_cols = st.columns(5)
-
-                    if btn_cols[0].button(
-                        "Complete",
-                        key=f"complete_{occurrence['id']}",
-                    ):
-                        try:
-                            complete_occurrence(occurrence["id"])
-                        except ValueError as exc:
-                            st.error(str(exc))
-                        else:
-                            st.rerun()
-
-                    if btn_cols[1].button(
-                        "Skip",
-                        key=f"skip_{occurrence['id']}",
-                    ):
-                        try:
-                            skip_occurrence(occurrence["id"])
-                        except ValueError as exc:
-                            st.error(str(exc))
-                        else:
-                            st.rerun()
-
-                    if btn_cols[2].button(
-                        "Edit",
-                        key=f"edit_{occurrence['id']}",
-                    ):
-                        edit_task_dialog(occurrence["task_id"])
-
-                    if btn_cols[3].button(
-                        "Delete",
-                        key=f"delete_{occurrence['id']}",
-                    ):
-                        confirm_delete_task(
-                            occurrence["task_id"],
-                            occurrence["title"],
-                        )
-
-                    if btn_cols[4].button(
-                        "Archive",
-                        key=f"archive_{occurrence['id']}",
-                    ):
-                        confirm_archive_task(
-                            occurrence["task_id"],
-                            occurrence["title"],
-                        )
-                else:
-                    # Completed/skipped: show Edit, Delete, Archive
-                    btn_cols = st.columns(3)
-
-                    if btn_cols[0].button(
-                        "Edit",
-                        key=f"edit_{occurrence['id']}",
-                    ):
-                        edit_task_dialog(occurrence["task_id"])
-
-                    if btn_cols[1].button(
-                        "Delete",
-                        key=f"delete_{occurrence['id']}",
-                    ):
-                        confirm_delete_task(
-                            occurrence["task_id"],
-                            occurrence["title"],
-                        )
-
-                    if btn_cols[2].button(
-                        "Archive",
-                        key=f"archive_{occurrence['id']}",
-                    ):
-                        confirm_archive_task(
-                            occurrence["task_id"],
-                            occurrence["title"],
-                        )
+    if unscheduled:
+        st.markdown("---")
+        st.caption(f"📋 **Unscheduled** — {len(unscheduled)} task{'s' if len(unscheduled) != 1 else ''}")
+        for occurrence in unscheduled:
+            render_occurrence_card(occurrence)
 
 
 # ---------------------------------------------------------------------------
@@ -445,8 +699,9 @@ st.divider()
 st.subheader("Add a new task")
 st.caption("Create a one-time or recurring task.")
 
-if st.session_state.pop("task_created", False):
-    st.success("Task created.")
+created_message = st.session_state.pop("task_created", None)
+if created_message:
+    st.success(created_message if isinstance(created_message, str) else "Task created.")
 
 # Outside the form so that changing it reruns the app and reveals the
 # recurrence fields immediately.
@@ -463,6 +718,10 @@ weekday = None
 start_date = None
 has_end_date = False
 end_date = None
+due_date = None
+
+if task_type == "one_time":
+    due_date = st.date_input("Date", value=selected_date)
 
 if task_type == "recurring":
     recurrence_type = st.selectbox(
@@ -558,6 +817,8 @@ if submitted:
                 start_date=(
                     start_date.isoformat()
                     if task_type == "recurring" and start_date is not None
+                    else due_date.isoformat()
+                    if task_type == "one_time" and due_date is not None
                     else None
                 ),
                 end_date=(
@@ -575,10 +836,19 @@ if submitted:
 
                 if generation_end >= generation_start:
                     generate_occurrences(generation_start, generation_end)
+            else:
+                # One-time task: create its single occurrence on the chosen date.
+                generate_occurrences(due_date, due_date)
 
         except ValueError as exc:
             st.error(str(exc))
 
         else:
-            st.session_state["task_created"] = True
+            if task_type == "one_time":
+                st.session_state["task_created"] = (
+                    f"Task created for {due_date:%A, %B %d, %Y}. "
+                    "Select that date in the sidebar to see it."
+                )
+            else:
+                st.session_state["task_created"] = "Task created."
             st.rerun()

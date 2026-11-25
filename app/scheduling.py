@@ -1,0 +1,455 @@
+"""Scheduling logic and AI-ready proposal model for Tempo.
+
+This module is intentionally independent of Streamlit so that an AI scheduling
+engine can propose, validate, and persist schedules without touching the UI.
+
+Architecture (Ex06):
+    User goals/preferences
+        → ScheduleProposal objects
+        → validate_proposals()  (conflict + constraint checks)
+        → User review / adjustment
+        → User approval
+        → apply_proposals()     (database persistence)
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+from app.database import get_connection
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ScheduleProposal:
+    """A proposed schedule slot for one task or occurrence.
+
+    The AI planner can produce a list of these without immediately writing to
+    the database.  After the user reviews and approves, call apply_proposals().
+    """
+
+    task_id: int
+    occurrence_id: Optional[int]       # None when proposing a brand-new slot
+    proposed_date: str                 # YYYY-MM-DD
+    proposed_start_time: Optional[str] # HH:MM  (None = unscheduled)
+    proposed_end_time: Optional[str]   # HH:MM  (None = unscheduled)
+    duration_minutes: Optional[int]    # planned duration
+    priority: str                      # low / medium / high
+    reason: str                        # human-readable explanation
+    is_fixed: bool = False             # True = anchor that cannot be moved
+
+
+# ---------------------------------------------------------------------------
+# Conflict detection  (Ex04)
+# ---------------------------------------------------------------------------
+
+
+def _time_to_minutes(hhmm: str) -> int:
+    """Convert HH:MM string to minutes since midnight."""
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def _interval_parts(start: int, end: int) -> list[tuple[int, int]]:
+    """Return one or two [s, e) intervals within [0, 1440) for a time range."""
+    if end <= start:
+        parts = []
+        if start < 24 * 60:
+            parts.append((start, 24 * 60))
+        if end > 0:
+            parts.append((0, end))
+        return parts
+    return [(start, end)]
+
+
+def _intervals_overlap(
+    start_a: int,
+    end_a: int,
+    start_b: int,
+    end_b: int,
+) -> bool:
+    """Return True when two [start, end) intervals overlap.
+
+    Consecutive intervals (end_a == start_b) do NOT overlap.
+    Handles cross-midnight by splitting wrapping intervals at midnight.
+    """
+    parts_a = _interval_parts(start_a, end_a)
+    parts_b = _interval_parts(start_b, end_b)
+    for s_a, e_a in parts_a:
+        for s_b, e_b in parts_b:
+            if max(s_a, s_b) < min(e_a, e_b):
+                return True
+    return False
+
+
+def detect_conflicts(
+    target_date: date,
+    db_path=None,
+) -> list[tuple[sqlite3.Row, sqlite3.Row]]:
+    """Return pairs of overlapping scheduled occurrences for target_date.
+
+    Skipped and unscheduled (no start_time or no end_time) occurrences are
+    excluded.  Each pair is returned once: (earlier_start, later_start).
+
+    Returns:
+        List of (occurrence_a, occurrence_b) tuples that overlap.
+    """
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                o.id,
+                o.task_id,
+                t.title,
+                t.priority,
+                o.start_time,
+                o.end_time,
+                o.status
+            FROM task_occurrences AS o
+            JOIN tasks AS t ON o.task_id = t.id
+            WHERE o.scheduled_date = ?
+              AND t.is_active = 1
+              AND o.status != 'skipped'
+              AND o.start_time IS NOT NULL
+              AND o.end_time IS NOT NULL
+            ORDER BY o.start_time, o.id
+            """,
+            (target_date.isoformat(),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    conflicts: list[tuple[sqlite3.Row, sqlite3.Row]] = []
+
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            a = rows[i]
+            b = rows[j]
+            sa = _time_to_minutes(a["start_time"])
+            ea = _time_to_minutes(a["end_time"])
+            sb = _time_to_minutes(b["start_time"])
+            eb = _time_to_minutes(b["end_time"])
+            if _intervals_overlap(sa, ea, sb, eb):
+                conflicts.append((a, b))
+
+    return conflicts
+
+
+# ---------------------------------------------------------------------------
+# Daily planning metrics  (Ex05)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DailyMetrics:
+    """Aggregated metrics for a single day's schedule."""
+
+    total_tasks: int = 0
+    completed_tasks: int = 0
+    skipped_tasks: int = 0
+    pending_tasks: int = 0
+    completion_pct: float = 0.0
+    total_planned_minutes: int = 0
+    remaining_planned_minutes: int = 0
+    conflict_count: int = 0
+    unscheduled_count: int = 0
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping [start, end) intervals (all in minutes-since-midnight).
+
+    Cross-midnight intervals (end <= start) have 24*60 added to their end so
+    they sort and merge correctly.
+    """
+    normalised = []
+    for s, e in intervals:
+        if e <= s:
+            e += 24 * 60
+        normalised.append((s, e))
+
+    if not normalised:
+        return []
+
+    normalised.sort()
+    merged = [normalised[0]]
+    for s, e in normalised[1:]:
+        if s < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def compute_daily_metrics(
+    target_date: date,
+    db_path=None,
+) -> DailyMetrics:
+    """Compute planning metrics for target_date.
+
+    Overlapping intervals are merged before summing occupied time so that
+    double-counting does not inflate the total.
+    """
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                o.id,
+                o.task_id,
+                o.start_time,
+                o.end_time,
+                o.status,
+                t.estimated_minutes
+            FROM task_occurrences AS o
+            JOIN tasks AS t ON o.task_id = t.id
+            WHERE o.scheduled_date = ?
+              AND t.is_active = 1
+            """,
+            (target_date.isoformat(),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    metrics = DailyMetrics()
+    metrics.total_tasks = len(rows)
+
+    scheduled_intervals: list[tuple[int, int]] = []
+
+    for row in rows:
+        status = row["status"]
+        if status == "completed":
+            metrics.completed_tasks += 1
+        elif status == "skipped":
+            metrics.skipped_tasks += 1
+        else:
+            metrics.pending_tasks += 1
+
+        # Collect intervals for non-skipped occurrences that have times
+        if status != "skipped" and row["start_time"] and row["end_time"]:
+            s = _time_to_minutes(row["start_time"])
+            e = _time_to_minutes(row["end_time"])
+            scheduled_intervals.append((s, e))
+        elif not row["start_time"]:
+            metrics.unscheduled_count += 1
+
+    if metrics.total_tasks > 0:
+        metrics.completion_pct = (
+            metrics.completed_tasks / metrics.total_tasks * 100
+        )
+
+    # Total planned minutes = sum of merged interval lengths (no double-counting)
+    merged = _merge_intervals(scheduled_intervals)
+    metrics.total_planned_minutes = sum(e - s for s, e in merged)
+
+    # Remaining = only pending intervals
+    pending_intervals: list[tuple[int, int]] = []
+    for row in rows:
+        if row["status"] == "pending" and row["start_time"] and row["end_time"]:
+            s = _time_to_minutes(row["start_time"])
+            e = _time_to_minutes(row["end_time"])
+            pending_intervals.append((s, e))
+
+    merged_pending = _merge_intervals(pending_intervals)
+    metrics.remaining_planned_minutes = sum(e - s for s, e in merged_pending)
+
+    metrics.conflict_count = len(detect_conflicts(target_date, db_path))
+
+    return metrics
+
+
+# ---------------------------------------------------------------------------
+# Occurrence-level rescheduling  (Ex03 backend)
+# ---------------------------------------------------------------------------
+
+
+def reschedule_occurrence(
+    occurrence_id: int,
+    new_date: Optional[str] = None,
+    new_start_time: Optional[str] = None,
+    new_duration_minutes: Optional[int] = None,
+    db_path=None,
+) -> None:
+    """Reschedule a single occurrence without touching the parent task series.
+
+    Supported changes:
+        - new_date:            move to a different day
+        - new_start_time:      change start time (HH:MM)
+        - new_duration_minutes: change duration and recalculate end time
+
+    Constraints:
+        - Only pending occurrences can be rescheduled.
+        - Completed and skipped occurrences are never modified.
+        - For recurring tasks, only the selected occurrence is changed.
+
+    Raises:
+        ValueError: for validation failures or constraint violations.
+    """
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT o.id, o.task_id, o.scheduled_date, o.start_time,
+                   o.end_time, o.status, t.task_type, t.estimated_minutes
+            FROM task_occurrences o
+            JOIN tasks t ON o.task_id = t.id
+            WHERE o.id = ?
+            """,
+            (occurrence_id,),
+        ).fetchone()
+
+        if row is None:
+            raise ValueError(f"Occurrence {occurrence_id} does not exist.")
+
+        if row["status"] != "pending":
+            raise ValueError(
+                f"Cannot reschedule a {row['status']} occurrence."
+            )
+
+        # Validate new_date
+        target_date = row["scheduled_date"]
+        if new_date is not None:
+            try:
+                d = datetime.strptime(new_date, "%Y-%m-%d").date()
+                if d.isoformat() != new_date:
+                    raise ValueError
+                target_date = new_date
+            except (ValueError, TypeError):
+                raise ValueError("New date must use YYYY-MM-DD format.")
+
+        # Validate new_start_time
+        start_time = row["start_time"]
+        if new_start_time is not None:
+            try:
+                parsed = datetime.strptime(new_start_time, "%H:%M")
+                if parsed.strftime("%H:%M") != new_start_time:
+                    raise ValueError
+                start_time = new_start_time
+            except (ValueError, TypeError):
+                raise ValueError("Start time must use HH:MM format.")
+
+        # Recalculate end time
+        duration = new_duration_minutes if new_duration_minutes is not None else row["estimated_minutes"]
+        end_time: Optional[str] = None
+        if start_time is not None and duration is not None:
+            start_dt = datetime.strptime(start_time, "%H:%M")
+            end_dt = start_dt + timedelta(minutes=duration)
+            end_time = end_dt.strftime("%H:%M")
+
+        with conn:
+            conn.execute(
+                """
+                UPDATE task_occurrences
+                SET scheduled_date = ?,
+                    start_time = ?,
+                    end_time = ?
+                WHERE id = ?
+                """,
+                (target_date, start_time, end_time, occurrence_id),
+            )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# AI proposal workflow helpers  (Ex06)
+# ---------------------------------------------------------------------------
+
+
+def validate_proposals(
+    proposals: list[ScheduleProposal],
+) -> list[tuple[ScheduleProposal, ScheduleProposal]]:
+    """Check a list of proposals for time conflicts before persisting.
+
+    Returns pairs of conflicting proposals so the caller / AI can resolve them.
+    Does NOT modify the database.
+    """
+    conflicts: list[tuple[ScheduleProposal, ScheduleProposal]] = []
+
+    scheduled = [
+        p for p in proposals
+        if p.proposed_start_time and p.proposed_end_time
+    ]
+
+    # Group by date, then check pairwise within each day
+    by_date: dict[str, list[ScheduleProposal]] = {}
+    for p in scheduled:
+        by_date.setdefault(p.proposed_date, []).append(p)
+
+    for day_proposals in by_date.values():
+        for i in range(len(day_proposals)):
+            for j in range(i + 1, len(day_proposals)):
+                a = day_proposals[i]
+                b = day_proposals[j]
+                sa = _time_to_minutes(a.proposed_start_time)
+                ea = _time_to_minutes(a.proposed_end_time)
+                sb = _time_to_minutes(b.proposed_start_time)
+                eb = _time_to_minutes(b.proposed_end_time)
+                if _intervals_overlap(sa, ea, sb, eb):
+                    conflicts.append((a, b))
+
+    return conflicts
+
+
+def apply_proposals(
+    proposals: list[ScheduleProposal],
+    db_path=None,
+) -> int:
+    """Persist approved schedule proposals to the database.
+
+    For each proposal:
+      - If occurrence_id is set, updates that occurrence's date/times.
+      - If occurrence_id is None, creates a new pending occurrence.
+
+    Returns:
+        Number of occurrences written.
+    """
+    conn = get_connection(db_path)
+    written = 0
+    try:
+        with conn:
+            for p in proposals:
+                if p.occurrence_id is not None:
+                    conn.execute(
+                        """
+                        UPDATE task_occurrences
+                        SET scheduled_date = ?,
+                            start_time = ?,
+                            end_time = ?
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (
+                            p.proposed_date,
+                            p.proposed_start_time,
+                            p.proposed_end_time,
+                            p.occurrence_id,
+                        ),
+                    )
+                    written += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO task_occurrences (
+                            task_id, scheduled_date, start_time, end_time, status
+                        )
+                        VALUES (?, ?, ?, ?, 'pending')
+                        ON CONFLICT(task_id, scheduled_date) DO NOTHING
+                        """,
+                        (
+                            p.task_id,
+                            p.proposed_date,
+                            p.proposed_start_time,
+                            p.proposed_end_time,
+                        ),
+                    )
+                    written += 1
+    finally:
+        conn.close()
+    return written
