@@ -45,6 +45,15 @@ Tempo is a Python-based personal time management application built with SQLite, 
       → apply_proposals() (SQLite persistence)
   ```
 
+### 7. User Profiles and Planning Preferences (Part 08)
+- **User Profile Management**: Manage name, multi-role configurations (`professional`, `student`, `freelancer`, `entrepreneur`, `custom`), timezone, and primary objectives.
+- **Daily Routines & Availability**: Configure wake/sleep times with automatic daily sleep/waking calculations, daily focus periods, and meal break schedules. Supports day-of-week specific availability windows.
+- **Personal Goals & Time Allocation**: Define SMART goals with category tags, weekly target hours, active/archive lifecycle, and associate tasks with goals (`ON DELETE SET NULL` task cascade).
+- **Fixed vs. Flexible Constraints**: Designate activities as `is_fixed` (immovable anchors like meetings, lectures, classes) or flexible, with optional `earliest_start_time` and `latest_end_time` scheduling bounds.
+- **Planning Preferences UI**: Dedicated 6-tab Streamlit interface ("User Profile", "Daily Routine", "Availability Windows", "Focus & Breaks", "Goals", "Workload & Feasibility") with real-time feedback and state persistence.
+- **Workload Feasibility & Overload Detection**: Backend engine calculates gross waking time, routine deductions, net available planning minutes, and checks for daily/weekly capacity overload and goal weekly fulfillment.
+- **Structured AI Planning Context**: `build_planning_context(target_date)` compiles complete contextual snapshots (`PlanningContext` with user profile, routines, weekly availability, active goals, fixed constraints, flexible tasks, and remaining minutes) serializable to JSON for LLM prompts in Part 09.
+
 ---
 
 ## Installation & Setup
@@ -91,4 +100,4 @@ Run the full automated test suite:
 ```bash
 python -m pytest tests/ -v
 ```
-All 230 tests run in isolated temporary SQLite databases.
+All 258 tests run in isolated temporary SQLite databases.
