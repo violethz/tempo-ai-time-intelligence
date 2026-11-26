@@ -55,6 +55,35 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 - **Workload Feasibility & Overload Detection**: Backend engine calculates gross waking time, routine deductions, net available planning minutes, and checks for daily/weekly capacity overload and goal weekly fulfillment.
 - **Structured AI Planning Context**: `build_planning_context(target_date)` compiles complete contextual snapshots (`PlanningContext` with user profile, routines, weekly availability, active goals, fixed constraints, flexible tasks, and remaining minutes) serializable to JSON for LLM prompts in Part 09.
 
+### 8. Mathematical Scheduling & Optimization Engine (Part 09)
+- **Google OR-Tools CP-SAT Engine**: Generates optimal, constraint-safe daily schedules deterministically without requiring an LLM or external network APIs.
+- **12 Hard Constraints**:
+  1. Fixed appointments are immovable anchors.
+  2. Completed and skipped occurrences cannot be rescheduled.
+  3. Completed occurrences remain historical occupied blocks.
+  4. Skipped occurrences consume zero planning capacity.
+  5. Selected activities must strictly fit within availability windows or waking hours.
+  6. Activity durations are preserved (tasks are indivisible).
+  7. Earliest start and latest end bounds are enforced.
+  8. Non-overlapping activities, protecting fixed events, meals, and sleep routines.
+  9. Daily productive limit (`max_productive_minutes_per_day`) is respected.
+  10. Recurring occurrence identities are preserved.
+  11. Activities are never duplicated.
+  12. Cross-midnight commitments are represented safely.
+- **Routines, Buffers & Focus Periods**:
+  - Meal breaks (lunch, dinner) are protected from work overlap.
+  - Inter-task transition buffers (e.g. 10–15 min) are enforced between flexible tasks.
+  - Tasks exceeding continuous focus limits are flagged rather than split.
+- **Multi-Objective Planning Strategies**:
+  - `Balanced`: Balances priority, goal progress, preferred focus windows, and deadline urgency.
+  - `Priority-first`: Emphasizes high and medium priority items.
+  - `Goal-oriented`: Maximizes time allocated to active personal goals and preferred weekdays.
+- **Streamlit Smart Planner**:
+  - Dedicated interactive UI with Before & After schedule comparison.
+  - Manual start-time adjustments and per-proposal exclusion toggles.
+  - Stale proposal detection against fresh SQLite state.
+  - Atomic persistence (`apply_proposals()`).
+
 ---
 
 ## Installation & Setup
@@ -101,4 +130,4 @@ Run the full automated test suite:
 ```bash
 python -m pytest tests/ -v
 ```
-All 270 tests run in isolated temporary SQLite databases.
+All 289 tests run in isolated temporary SQLite databases.
