@@ -1,4 +1,3 @@
-
 """Task management operations for Tempo."""
 
 from dataclasses import asdict
@@ -13,7 +12,6 @@ from app.recurrence import (
     reschedule_one_time_occurrence,
     reschedule_one_time_task,
 )
-
 
 PRIORITIES = {"low", "medium", "high"}
 TASK_TYPES = {"one_time", "recurring"}
@@ -32,6 +30,10 @@ EDITABLE_FIELDS = {
     "deadline",
     "start_date",
     "end_date",
+    "is_fixed",
+    "earliest_start_time",
+    "latest_end_time",
+    "goal_id",
 }
 
 
@@ -117,6 +119,26 @@ def validate_task(data: TaskCreate) -> None:
                 "Preferred time must use HH:MM format."
             ) from None
 
+    if data.earliest_start_time is not None:
+        try:
+            parsed = datetime.strptime(data.earliest_start_time, "%H:%M")
+            if parsed.strftime("%H:%M") != data.earliest_start_time:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError("Earliest start time must use HH:MM format.") from None
+
+    if data.latest_end_time is not None:
+        try:
+            parsed = datetime.strptime(data.latest_end_time, "%H:%M")
+            if parsed.strftime("%H:%M") != data.latest_end_time:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError("Latest end time must use HH:MM format.") from None
+
+    if data.earliest_start_time and data.latest_end_time:
+        if data.earliest_start_time > data.latest_end_time:
+            raise ValueError("Earliest start time cannot be later than latest end time.")
+
     if data.deadline is not None:
         try:
             if "T" in data.deadline:
@@ -190,9 +212,13 @@ def create_task(
                     preferred_time,
                     deadline,
                     start_date,
-                    end_date
+                    end_date,
+                    is_fixed,
+                    earliest_start_time,
+                    latest_end_time,
+                    goal_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.title.strip(),
@@ -207,6 +233,10 @@ def create_task(
                     data.deadline,
                     data.start_date,
                     data.end_date,
+                    1 if data.is_fixed else 0,
+                    data.earliest_start_time,
+                    data.latest_end_time,
+                    data.goal_id,
                 ),
             )
 
@@ -224,9 +254,13 @@ def create_task(
                         scheduled_date,
                         start_time,
                         end_time,
-                        status
+                        status,
+                        original_date,
+                        is_fixed,
+                        earliest_start_time,
+                        latest_end_time
                     )
-                    VALUES (?, ?, ?, ?, 'pending')
+                    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
                     ON CONFLICT(task_id, scheduled_date) DO NOTHING
                     """,
                     (
@@ -234,6 +268,10 @@ def create_task(
                         data.start_date,
                         data.preferred_time,
                         end_time,
+                        data.start_date,
+                        1 if data.is_fixed else 0,
+                        data.earliest_start_time,
+                        data.latest_end_time,
                     ),
                 )
 
@@ -248,6 +286,8 @@ def list_tasks(
     active_only: bool = True,
     priority: str | None = None,
     category: str | None = None,
+    goal_id: int | None = None,
+    is_fixed: bool | None = None,
 ) -> list[Task]:
     """List tasks with optional filters."""
 
@@ -271,6 +311,14 @@ def list_tasks(
         if category is not None:
             query += " AND category = ?"
             parameters.append(category)
+
+        if goal_id is not None:
+            query += " AND goal_id = ?"
+            parameters.append(goal_id)
+
+        if is_fixed is not None:
+            query += " AND is_fixed = ?"
+            parameters.append(1 if is_fixed else 0)
 
         query += " ORDER BY id"
 
@@ -335,17 +383,17 @@ def update_task(
             conn_check.close()
 
     # Store normalized title, just as create_task does.
-    if "title" in changes:
-        changes = {
-            **changes,
-            "title": proposed.title.strip(),
-        }
+    db_changes = dict(changes)
+    if "title" in db_changes:
+        db_changes["title"] = proposed.title.strip()
+    if "is_fixed" in db_changes:
+        db_changes["is_fixed"] = 1 if db_changes["is_fixed"] else 0
 
     columns = ", ".join(
-        f"{field} = ?" for field in changes
+        f"{field} = ?" for field in db_changes
     )
 
-    values = list(changes.values())
+    values = list(db_changes.values())
     values.append(task_id)
 
     conn = get_connection(db_path)
