@@ -804,6 +804,32 @@ elif nav_selection == "Planning Preferences":
     # -----------------------------------------------------------------------
     with tab1:
         st.subheader("Personal Profile")
+
+        # Active Saved Profile Overview Card
+        saved_roles_display = [VALID_ROLES.get(r, r) for r in current_profile.roles] if current_profile.roles else []
+        with st.container(border=True):
+            st.markdown(f"### 👤 {current_profile.display_name or 'Active Profile'}")
+            c_info1, c_info2 = st.columns(2)
+            if saved_roles_display:
+                c_info1.markdown(f"**Active Roles**: {', '.join(saved_roles_display)}")
+            else:
+                c_info1.markdown("**Active Roles**: _No roles assigned yet_")
+
+            if current_profile.custom_role:
+                c_info1.markdown(f"**Custom Role**: _{current_profile.custom_role}_")
+
+            c_info2.markdown(f"**Timezone**: `{current_profile.timezone or 'UTC'}`")
+            if current_profile.updated_at:
+                c_info2.caption(f"Last saved: {current_profile.updated_at}")
+
+            if current_profile.short_term_objectives or current_profile.long_term_objectives:
+                st.divider()
+                if current_profile.short_term_objectives:
+                    st.markdown(f"**Short-term Objectives (3–6 mo)**:  \n{current_profile.short_term_objectives}")
+                if current_profile.long_term_objectives:
+                    st.markdown(f"**Long-term Vision (1–3 yr)**:  \n{current_profile.long_term_objectives}")
+
+        st.markdown("#### Edit Profile & Roles")
         p_name = st.text_input("Display name", value=current_profile.display_name or "")
 
         role_keys = list(VALID_ROLES.keys())
@@ -835,6 +861,7 @@ elif nav_selection == "Planning Preferences":
                 )
                 save_profile(updated_prof)
                 st.success("User profile saved successfully.")
+                st.rerun()
             except ValueError as e:
                 st.error(str(e))
 
