@@ -1,4 +1,3 @@
-
 """Recurring task occurrence generation for Tempo."""
 
 import sqlite3
@@ -57,7 +56,7 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
         with conn:
             rows = conn.execute(
                 """
-                SELECT id, scheduled_date, status
+                SELECT id, scheduled_date, status, original_date
                 FROM task_occurrences
                 WHERE task_id = ?
                 ORDER BY scheduled_date
@@ -80,9 +79,10 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                     conn.execute(
                         """
                         INSERT INTO task_occurrences (
-                            task_id, scheduled_date, start_time, end_time
+                            task_id, scheduled_date, start_time, end_time,
+                            original_date, is_fixed, earliest_start_time, latest_end_time
                         )
-                        VALUES (?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(task_id, scheduled_date) DO NOTHING
                         """,
                         (
@@ -90,6 +90,10 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                             task.start_date,
                             task.preferred_time,
                             end_time,
+                            task.start_date,
+                            1 if task.is_fixed else 0,
+                            task.earliest_start_time,
+                            task.latest_end_time,
                         ),
                     )
                 return 0
@@ -116,13 +120,21 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                                 UPDATE task_occurrences
                                 SET scheduled_date = ?,
                                     start_time = ?,
-                                    end_time = ?
+                                    end_time = ?,
+                                    original_date = ?,
+                                    is_fixed = ?,
+                                    earliest_start_time = ?,
+                                    latest_end_time = ?
                                 WHERE id = ?
                                 """,
                                 (
                                     task.start_date,
                                     task.preferred_time,
                                     end_time,
+                                    task.start_date,
+                                    1 if task.is_fixed else 0,
+                                    task.earliest_start_time,
+                                    task.latest_end_time,
                                     row["id"],
                                 ),
                             )
@@ -134,12 +146,17 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
 
             for row in rows:
                 d = date.fromisoformat(row["scheduled_date"])
+                orig_d = (
+                    date.fromisoformat(row["original_date"])
+                    if row["original_date"]
+                    else d
+                )
                 if max_date is None or d > max_date:
                     max_date = d
 
                 if row["status"] == "pending":
                     pending_dates.append(d)
-                    if not occurs_on_date(task, d):
+                    if not occurs_on_date(task, orig_d):
                         conn.execute(
                             "DELETE FROM task_occurrences WHERE id = ?",
                             (row["id"],),
@@ -164,29 +181,46 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                 current_date = min_pending_date
                 while current_date <= max_date:
                     if occurs_on_date(task, current_date):
-                        end_time = calculate_end_time(
-                            task.preferred_time,
-                            task.estimated_minutes,
-                        )
-                        conn.execute(
+                        # Avoid regenerating if an occurrence exists for this date
+                        existing = conn.execute(
                             """
-                            INSERT INTO task_occurrences (
-                                task_id,
-                                scheduled_date,
-                                start_time,
-                                end_time
-                            )
-                            VALUES (?, ?, ?, ?)
-                            ON CONFLICT(task_id, scheduled_date)
-                            DO NOTHING
+                            SELECT id FROM task_occurrences
+                            WHERE task_id = ? AND (scheduled_date = ? OR original_date = ?)
                             """,
-                            (
-                                task.id,
-                                current_date.isoformat(),
+                            (task.id, current_date.isoformat(), current_date.isoformat()),
+                        ).fetchone()
+                        if existing is None:
+                            end_time = calculate_end_time(
                                 task.preferred_time,
-                                end_time,
-                            ),
-                        )
+                                task.estimated_minutes,
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO task_occurrences (
+                                    task_id,
+                                    scheduled_date,
+                                    start_time,
+                                    end_time,
+                                    original_date,
+                                    is_fixed,
+                                    earliest_start_time,
+                                    latest_end_time
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(task_id, scheduled_date)
+                                DO NOTHING
+                                """,
+                                (
+                                    task.id,
+                                    current_date.isoformat(),
+                                    task.preferred_time,
+                                    end_time,
+                                    current_date.isoformat(),
+                                    1 if task.is_fixed else 0,
+                                    task.earliest_start_time,
+                                    task.latest_end_time,
+                                ),
+                            )
                     current_date += timedelta(days=1)
 
         return deleted_count
@@ -283,15 +317,23 @@ def create_one_time_occurrence(
                     scheduled_date,
                     start_time,
                     end_time,
-                    status
+                    status,
+                    original_date,
+                    is_fixed,
+                    earliest_start_time,
+                    latest_end_time
                 )
-                VALUES (?, ?, ?, ?, 'pending')
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
                 """,
                 (
                     task_id,
                     iso_date,
                     task.preferred_time,
                     end_time,
+                    iso_date,
+                    1 if task.is_fixed else 0,
+                    task.earliest_start_time,
+                    task.latest_end_time,
                 ),
             )
 
@@ -446,9 +488,11 @@ def generate_occurrences(
     """Generate task occurrences for an inclusive date range.
 
     For recurring tasks, an occurrence is created on each day the task's
-    recurrence rule matches.  For one-time tasks whose ``start_date``
-    (i.e. scheduled date) falls inside the range, a single occurrence is
-    created on that date.
+    recurrence rule matches. If an occurrence for that day was moved to another
+    date, it will NOT be regenerated.
+
+    For one-time tasks whose start_date falls inside the range, a single
+    occurrence is created on that date.
 
     Existing occurrences are preserved, including their completion status.
 
@@ -478,15 +522,13 @@ def generate_occurrences(
         with conn:
             for task in tasks:
                 if task.task_type == "one_time":
-                    # One-time tasks store their scheduled date in
-                    # start_date.  Create a single occurrence if that
-                    # date falls inside the requested window.
                     if task.start_date is None:
                         continue
                     scheduled = date.fromisoformat(task.start_date)
                     if scheduled < start_date or scheduled > end_date:
                         continue
 
+                    # Check if already exists for this task
                     existing = conn.execute(
                         "SELECT id FROM task_occurrences WHERE task_id = ?",
                         (task.id,),
@@ -505,9 +547,13 @@ def generate_occurrences(
                             task_id,
                             scheduled_date,
                             start_time,
-                            end_time
+                            end_time,
+                            original_date,
+                            is_fixed,
+                            earliest_start_time,
+                            latest_end_time
                         )
-                        VALUES (?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(task_id, scheduled_date)
                         DO NOTHING
                         """,
@@ -516,6 +562,10 @@ def generate_occurrences(
                             scheduled.isoformat(),
                             task.preferred_time,
                             end_time,
+                            scheduled.isoformat(),
+                            1 if task.is_fixed else 0,
+                            task.earliest_start_time,
+                            task.latest_end_time,
                         ),
                     )
 
@@ -526,6 +576,20 @@ def generate_occurrences(
 
                     while current_date <= end_date:
                         if occurs_on_date(task, current_date):
+                            # Ensure we do not recreate an occurrence that was rescheduled
+                            iso_current = current_date.isoformat()
+                            existing = conn.execute(
+                                """
+                                SELECT id FROM task_occurrences
+                                WHERE task_id = ? AND (scheduled_date = ? OR original_date = ?)
+                                """,
+                                (task.id, iso_current, iso_current),
+                            ).fetchone()
+
+                            if existing is not None:
+                                current_date += timedelta(days=1)
+                                continue
+
                             end_time = calculate_end_time(
                                 task.preferred_time,
                                 task.estimated_minutes,
@@ -537,17 +601,25 @@ def generate_occurrences(
                                     task_id,
                                     scheduled_date,
                                     start_time,
-                                    end_time
+                                    end_time,
+                                    original_date,
+                                    is_fixed,
+                                    earliest_start_time,
+                                    latest_end_time
                                 )
-                                VALUES (?, ?, ?, ?)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(task_id, scheduled_date)
                                 DO NOTHING
                                 """,
                                 (
                                     task.id,
-                                    current_date.isoformat(),
+                                    iso_current,
                                     task.preferred_time,
                                     end_time,
+                                    iso_current,
+                                    1 if task.is_fixed else 0,
+                                    task.earliest_start_time,
+                                    task.latest_end_time,
                                 ),
                             )
 
@@ -584,7 +656,12 @@ def get_occurrences(
                 o.start_time,
                 o.end_time,
                 o.status,
-                o.completed_at
+                o.completed_at,
+                o.original_date,
+                COALESCE(o.is_fixed, t.is_fixed, 0) AS is_fixed,
+                COALESCE(o.earliest_start_time, t.earliest_start_time) AS earliest_start_time,
+                COALESCE(o.latest_end_time, t.latest_end_time) AS latest_end_time,
+                t.goal_id
             FROM task_occurrences AS o
             JOIN tasks AS t
                 ON o.task_id = t.id

@@ -16,40 +16,47 @@ DB_PATH_ENV_VAR = "TEMPO_DB_PATH"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    title             TEXT    NOT NULL CHECK (length(trim(title)) > 0),
-    description       TEXT,
-    category          TEXT,
-    priority          TEXT    NOT NULL DEFAULT 'medium'
-                              CHECK (priority IN ('low', 'medium', 'high')),
-    estimated_minutes INTEGER CHECK (estimated_minutes IS NULL
-                                     OR estimated_minutes > 0),
-    task_type         TEXT    NOT NULL DEFAULT 'one_time'
-                              CHECK (task_type IN ('one_time', 'recurring')),
-    recurrence_rule TEXT NOT NULL DEFAULT 'none'
-        CHECK (recurrence_rule IN ('none', 'daily', 'weekdays', 'weekly')),
-    recurrence_weekday INTEGER
-        CHECK (recurrence_weekday IS NULL OR recurrence_weekday BETWEEN 0 AND 6),
-    preferred_time    TEXT,   -- HH:MM
-    deadline          TEXT,   -- ISO 8601 date or datetime
-    created_at        TEXT    NOT NULL
-                              DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
-    is_active         INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-    start_date        TEXT,   -- YYYY-MM-DD
-    end_date          TEXT    -- YYYY-MM-DD
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    title               TEXT    NOT NULL CHECK (length(trim(title)) > 0),
+    description         TEXT,
+    category            TEXT,
+    priority            TEXT    NOT NULL DEFAULT 'medium'
+                                CHECK (priority IN ('low', 'medium', 'high')),
+    estimated_minutes   INTEGER CHECK (estimated_minutes IS NULL
+                                       OR estimated_minutes > 0),
+    task_type           TEXT    NOT NULL DEFAULT 'one_time'
+                                CHECK (task_type IN ('one_time', 'recurring')),
+    recurrence_rule     TEXT    NOT NULL DEFAULT 'none'
+                                CHECK (recurrence_rule IN ('none', 'daily', 'weekdays', 'weekly')),
+    recurrence_weekday  INTEGER CHECK (recurrence_weekday IS NULL OR recurrence_weekday BETWEEN 0 AND 6),
+    preferred_time      TEXT,   -- HH:MM
+    deadline            TEXT,   -- ISO 8601 date or datetime
+    created_at          TEXT    NOT NULL
+                                DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    is_active           INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    start_date          TEXT,   -- YYYY-MM-DD
+    end_date            TEXT,   -- YYYY-MM-DD
+    is_fixed            INTEGER NOT NULL DEFAULT 0 CHECK (is_fixed IN (0, 1)),
+    earliest_start_time TEXT,   -- HH:MM (for flexible tasks)
+    latest_end_time     TEXT,   -- HH:MM (for flexible tasks)
+    goal_id             INTEGER REFERENCES goals (id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS task_occurrences (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id        INTEGER NOT NULL,
-    scheduled_date TEXT    NOT NULL,   -- YYYY-MM-DD
-    start_time     TEXT,               -- planned start (HH:MM)
-    end_time       TEXT,               -- planned end (HH:MM)
-    status         TEXT    NOT NULL DEFAULT 'pending'
-                           CHECK (status IN ('pending', 'completed', 'skipped')),
-    completed_at   TEXT,               -- ISO 8601 local timestamp
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id             INTEGER NOT NULL,
+    scheduled_date      TEXT    NOT NULL,   -- YYYY-MM-DD
+    start_time          TEXT,               -- planned start (HH:MM)
+    end_time            TEXT,               -- planned end (HH:MM)
+    status              TEXT    NOT NULL DEFAULT 'pending'
+                                CHECK (status IN ('pending', 'completed', 'skipped')),
+    completed_at        TEXT,               -- ISO 8601 local timestamp
+    original_date       TEXT,               -- original date before manual rescheduling
+    is_fixed            INTEGER CHECK (is_fixed IS NULL OR is_fixed IN (0, 1)),
+    earliest_start_time TEXT,               -- optional occurrence-level override
+    latest_end_time     TEXT,               -- optional occurrence-level override
     FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
-    UNIQUE (task_id, scheduled_date)   -- at most one occurrence per task per day
+    UNIQUE (task_id, scheduled_date)
 );
 
 CREATE TABLE IF NOT EXISTS task_history (
@@ -62,12 +69,67 @@ CREATE TABLE IF NOT EXISTS task_history (
     FOREIGN KEY (occurrence_id) REFERENCES task_occurrences (id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS user_profile (
+    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+    display_name           TEXT,
+    roles                  TEXT    NOT NULL DEFAULT '[]', -- JSON list of role strings
+    custom_role            TEXT,
+    short_term_objectives  TEXT,
+    long_term_objectives   TEXT,
+    timezone               TEXT    NOT NULL DEFAULT 'UTC',
+    created_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS planning_preferences (
+    id                             INTEGER PRIMARY KEY CHECK (id = 1),
+    wake_up_time                   TEXT    NOT NULL DEFAULT '07:00',
+    bedtime                        TEXT    NOT NULL DEFAULT '23:00',
+    max_productive_minutes_per_day INTEGER NOT NULL DEFAULT 480 CHECK (max_productive_minutes_per_day > 0),
+    preferred_focus_periods        TEXT    NOT NULL DEFAULT '["morning"]', -- JSON list
+    lunch_start_time               TEXT    DEFAULT '12:00',
+    lunch_duration_minutes         INTEGER DEFAULT 60 CHECK (lunch_duration_minutes IS NULL OR lunch_duration_minutes >= 0),
+    dinner_start_time              TEXT    DEFAULT '19:00',
+    dinner_duration_minutes        INTEGER DEFAULT 60 CHECK (dinner_duration_minutes IS NULL OR dinner_duration_minutes >= 0),
+    min_break_duration             INTEGER NOT NULL DEFAULT 15 CHECK (min_break_duration >= 0),
+    preferred_transition_buffer    INTEGER NOT NULL DEFAULT 10 CHECK (preferred_transition_buffer >= 0),
+    max_continuous_focus_duration  INTEGER NOT NULL DEFAULT 90 CHECK (max_continuous_focus_duration > 0),
+    created_at                     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at                     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS availability_windows (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    weekday      INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    start_time   TEXT    NOT NULL, -- HH:MM
+    end_time     TEXT    NOT NULL, -- HH:MM
+    is_available INTEGER NOT NULL DEFAULT 1 CHECK (is_available IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    title                   TEXT    NOT NULL CHECK (length(trim(title)) > 0),
+    description             TEXT,
+    category                TEXT,
+    priority                TEXT    NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high')),
+    target_minutes_per_week INTEGER NOT NULL DEFAULT 0 CHECK (target_minutes_per_week >= 0),
+    deadline                TEXT,   -- YYYY-MM-DD
+    preferred_days          TEXT    NOT NULL DEFAULT '[]', -- JSON list of ints 0-6
+    is_active               INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_occurrences_date
     ON task_occurrences (scheduled_date);
 CREATE INDEX IF NOT EXISTS idx_occurrences_task
     ON task_occurrences (task_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_active
     ON tasks (is_active);
+CREATE INDEX IF NOT EXISTS idx_avail_weekday
+    ON availability_windows (weekday);
+CREATE INDEX IF NOT EXISTS idx_goals_active
+    ON goals (is_active);
 """
 
 
@@ -95,12 +157,34 @@ def get_connection(db_path=None):
 
 def _migrate_database(conn: sqlite3.Connection) -> None:
     """Apply incremental migrations to an existing database if needed."""
+    # Tasks table migrations
     cursor = conn.execute("PRAGMA table_info(tasks)")
-    columns = {row["name"] for row in cursor.fetchall()}
-    if "start_date" not in columns:
+    task_columns = {row["name"] for row in cursor.fetchall()}
+    if "start_date" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN start_date TEXT")
-    if "end_date" not in columns:
+    if "end_date" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN end_date TEXT")
+    if "is_fixed" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN is_fixed INTEGER NOT NULL DEFAULT 0 CHECK (is_fixed IN (0, 1))")
+    if "earliest_start_time" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN earliest_start_time TEXT")
+    if "latest_end_time" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN latest_end_time TEXT")
+    if "goal_id" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN goal_id INTEGER REFERENCES goals (id) ON DELETE SET NULL")
+
+    # Task occurrences migrations
+    cursor_occ = conn.execute("PRAGMA table_info(task_occurrences)")
+    occ_columns = {row["name"] for row in cursor_occ.fetchall()}
+    if "original_date" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN original_date TEXT")
+        conn.execute("UPDATE task_occurrences SET original_date = scheduled_date WHERE original_date IS NULL")
+    if "is_fixed" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN is_fixed INTEGER CHECK (is_fixed IS NULL OR is_fixed IN (0, 1))")
+    if "earliest_start_time" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN earliest_start_time TEXT")
+    if "latest_end_time" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN latest_end_time TEXT")
 
 
 def initialize_database(db_path=None):
