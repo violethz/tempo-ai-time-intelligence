@@ -25,6 +25,12 @@ from app.models import (
     TaskCreate,
     UserProfile,
 )
+from app.optimizer import (
+    OptimizationConfig,
+    OptimizationResult,
+    optimize_daily_schedule,
+    validate_proposals_against_current_db,
+)
 from app.profiles import (
     calculate_sleep_and_waking_minutes,
     get_availability_windows,
@@ -36,12 +42,14 @@ from app.profiles import (
 )
 from app.recurrence import generate_occurrences, get_occurrences
 from app.scheduling import (
+    ScheduleProposal,
+    apply_proposals,
     compute_daily_metrics,
     detect_conflicts,
     reschedule_occurrence,
 )
 from app.tasks import archive_task, create_task, delete_task, get_task, update_task
-from app.workload import check_workload_overload
+from app.workload import build_planning_context, check_workload_overload
 
 st.set_page_config(page_title="Tempo - Personal AI Time Manager", layout="wide")
 
@@ -61,7 +69,7 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 nav_selection = st.sidebar.radio(
     "Navigation",
-    ["Daily Schedule", "Planning Preferences"],
+    ["Daily Schedule", "Planning Preferences", "Smart Planner"],
     index=0,
 )
 
@@ -1101,3 +1109,302 @@ elif nav_selection == "Planning Preferences":
                 st.progress(min(1.0, pct / 100.0))
         else:
             st.info("No active goals to track.")
+
+
+# ===========================================================================
+# PAGE 3: SMART PLANNER (Part 09: Mathematical Optimization Engine)
+# ===========================================================================
+elif nav_selection == "Smart Planner":
+    st.header("🧠 Smart Planner (Mathematical Optimization Engine)")
+    st.caption("Automatically compute an optimal, constraint-safe daily schedule using Google OR-Tools CP-SAT.")
+
+    if "smart_planner_applied_msg" in st.session_state:
+        st.success(st.session_state.pop("smart_planner_applied_msg"))
+
+    # 1. Planning Date Selector
+    col_d1, col_d2 = st.columns([2, 3])
+    with col_d1:
+        plan_date = st.date_input("Target Planning Date", value=date.today(), key="smart_plan_date")
+
+    # 2. Build Fresh Planning Context
+    ctx = build_planning_context(plan_date)
+
+    with col_d2:
+        user_prof = ctx.profile
+        roles_str = ", ".join([VALID_ROLES.get(r, r) for r in user_prof.get("roles", [])]) or "None"
+        st.info(f"👤 **{user_prof.get('display_name') or 'Default Profile'}** · Roles: {roles_str} · Timezone: `{user_prof.get('timezone', 'UTC')}`")
+
+    # 3. Available Planning Capacity & Commitments Overview
+    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+    daily_cap = ctx.scheduling_constraints.get("configured_daily_capacity_minutes", 0)
+    c_m1.metric("Daily Configured Capacity", f"{daily_cap} min", f"{daily_cap / 60:.1f} hrs")
+    c_m2.metric("Fixed Commitments", f"{len(ctx.fixed_commitments)} activities")
+    c_m3.metric("Flexible Scheduled", f"{len(ctx.flexible_tasks)} activities")
+    c_m4.metric("Unscheduled Backlog", f"{len(ctx.unscheduled_tasks)} activities")
+
+    # Active Goals pill display
+    if ctx.active_goals:
+        goal_labels = [f"🎯 {g['title']} ({g['target_minutes_per_week']}m/wk)" for g in ctx.active_goals]
+        st.caption("Active Goals: " + " · ".join(goal_labels))
+
+    st.divider()
+
+    # 4. Planning Configuration & Strategy Selector
+    st.subheader("Optimization Controls")
+    c_opt1, c_opt2 = st.columns([2, 3])
+    with c_opt1:
+        strategy_choice = st.selectbox(
+            "Planning Strategy",
+            ["balanced", "priority_first", "goal_oriented"],
+            index=0,
+            format_func=lambda s: {
+                "balanced": "⚖️ Balanced (Priority + Goals + Focus Periods)",
+                "priority_first": "🔥 Priority-First (High & Urgent Tasks First)",
+                "goal_oriented": "🎯 Goal-Oriented (Maximize Goal Allocations)",
+            }.get(s, s),
+            help="Select the objective weight profile used by the CP-SAT solver.",
+        )
+    with c_opt2:
+        with st.expander("Advanced Optimization Parameters", expanded=False):
+            max_runtime = st.slider("Max Solver Runtime (seconds)", min_value=1.0, max_value=30.0, value=10.0, step=1.0)
+            include_unscheduled = st.checkbox("Include unscheduled activities from backlog", value=True)
+            allow_moving = st.checkbox("Allow moving existing flexible activities", value=True)
+            respect_buffers = st.checkbox("Enforce transition buffers between activities", value=True)
+            respect_focus = st.checkbox("Reward preferred focus periods", value=True)
+            respect_meals = st.checkbox("Protect lunch and dinner routines", value=True)
+
+    if st.button("⚡ Optimize My Schedule", type="primary", use_container_width=True):
+        config = OptimizationConfig(
+            planning_date=plan_date.isoformat(),
+            max_solver_runtime_seconds=float(max_runtime),
+            planning_strategy=strategy_choice,
+            allow_moving_flexible_activities=allow_moving,
+            include_unscheduled_activities=include_unscheduled,
+            respect_buffers=respect_buffers,
+            respect_focus_periods=respect_focus,
+            respect_meal_breaks=respect_meals,
+        )
+
+        with st.spinner("Solving mathematical scheduling model with Google OR-Tools CP-SAT..."):
+            result = optimize_daily_schedule(ctx, config=config)
+
+        # Cache in session state
+        st.session_state["smart_planner_result"] = result
+        st.session_state["smart_planner_proposals"] = result.proposed_schedule
+        st.session_state["smart_planner_excluded"] = set()
+        st.session_state["smart_planner_time_adjustments"] = {}
+        st.session_state["smart_planner_date_str"] = plan_date.isoformat()
+
+    # 5. Render Optimization Results
+    if "smart_planner_result" in st.session_state:
+        res: OptimizationResult = st.session_state["smart_planner_result"]
+        proposals: list[ScheduleProposal] = st.session_state.get("smart_planner_proposals", [])
+        excluded_ids: set[int] = st.session_state.get("smart_planner_excluded", set())
+        time_adjustments: dict[int, str] = st.session_state.get("smart_planner_time_adjustments", {})
+
+        st.divider()
+        st.subheader("Optimization Results & Proposed Schedule")
+
+        # Status Banner
+        status_color = "🟢" if res.solver_status == "OPTIMAL" else ("🟡" if res.solver_status == "FEASIBLE" else "🔴")
+        diag = res.diagnostics
+        st.markdown(
+            f"### {status_color} Solver Status: **{res.solver_status}**  \n"
+            f"**Runtime**: `{res.runtime_seconds:.3f}s` · **Variables**: `{diag.num_variables}` · **Constraints**: `{diag.num_constraints}`"
+            + (f" · **Objective Score**: `{res.objective_score:.0f}`" if res.objective_score is not None else "")
+        )
+
+        if diag.conflicts:
+            for conf in diag.conflicts:
+                st.error(f"❌ Constraint Violation: {conf}")
+
+        # Metrics Row
+        r_c1, r_c2, r_c3 = st.columns(3)
+        r_c1.metric("Planned Duration", f"{res.planned_activity_minutes} min", f"{res.planned_activity_minutes / 60:.1f} hrs")
+        r_c2.metric("Remaining Available Capacity", f"{res.remaining_capacity_minutes} min", f"{res.remaining_capacity_minutes / 60:.1f} hrs")
+        goal_mins = sum(res.goal_contributions.values())
+        r_c3.metric("Goal Contribution", f"{goal_mins} min", f"{len(res.goal_contributions)} active goals")
+
+        # Tabs: Proposed Schedule vs Comparison vs Diagnostics
+        tab_prop, tab_comp, tab_unsch = st.tabs([
+            "📋 Proposed Schedule & Adjustments",
+            "⚖️ Before & After Comparison",
+            "🔍 Unscheduled Activities & Diagnostics",
+        ])
+
+        with tab_prop:
+            st.markdown("#### Review, Adjust, or Exclude Proposals")
+            st.caption("Uncheck activities you wish to exclude, or fine-tune proposed start times before approval.")
+
+            if not proposals:
+                st.info("No flexible activities were proposed for scheduling.")
+            else:
+                for idx, p in enumerate(proposals):
+                    key_id = p.occurrence_id if p.occurrence_id is not None else -p.task_id
+                    is_excluded = key_id in excluded_ids
+
+                    with st.container(border=True):
+                        p_col1, p_col2, p_col3 = st.columns([1, 4, 2])
+                        with p_col1:
+                            include_checked = st.checkbox(
+                                "Include",
+                                value=not is_excluded,
+                                key=f"prop_inc_{idx}_{key_id}",
+                                label_visibility="collapsed",
+                            )
+                            if include_checked == is_excluded:
+                                if include_checked:
+                                    excluded_ids.discard(key_id)
+                                else:
+                                    excluded_ids.add(key_id)
+                                st.session_state["smart_planner_excluded"] = excluded_ids
+                                st.rerun()
+
+                        with p_col2:
+                            strike = "~~" if is_excluded else ""
+                            st.markdown(f"**{strike}{p.priority.capitalize()} Priority · {p.duration_minutes} min{strike}**")
+                            st.caption(f"_{p.reason}_")
+
+                        with p_col3:
+                            curr_val = time_adjustments.get(key_id, p.proposed_start_time or "")
+                            new_time = st.text_input(
+                                "Start Time",
+                                value=curr_val,
+                                key=f"prop_time_{idx}_{key_id}",
+                                disabled=is_excluded,
+                            )
+                            if new_time != curr_val:
+                                time_adjustments[key_id] = new_time
+                                st.session_state["smart_planner_time_adjustments"] = time_adjustments
+
+        with tab_comp:
+            st.markdown("#### Schedule Timeline Comparison")
+            col_before, col_after = st.columns(2)
+            with col_before:
+                st.markdown("##### 📅 Current Schedule (Before)")
+                cur_occs = get_occurrences(plan_date)
+                if not cur_occs:
+                    st.write("_No occurrences currently scheduled for this date._")
+                else:
+                    for o in cur_occs:
+                        time_str = format_time_range(o["start_time"], o["end_time"]) or "Unscheduled"
+                        fixed_tag = " `[FIXED]`" if bool(o["is_fixed"]) else ""
+                        st.write(f"- **{time_str}**: {o['title']} ({o['priority']}){fixed_tag}")
+
+            with col_after:
+                st.markdown("##### 🚀 Proposed Schedule (After)")
+                # Show fixed activities + active proposals
+                timeline_items = []
+                for f in ctx.fixed_commitments:
+                    timeline_items.append({
+                        "time": format_time_range(f.get("start_time"), f.get("end_time")),
+                        "title": f.get("title", ""),
+                        "badge": " `[FIXED]`",
+                        "sort_key": f.get("start_time") or "99:99",
+                    })
+
+                for p in proposals:
+                    key_id = p.occurrence_id if p.occurrence_id is not None else -p.task_id
+                    if key_id not in excluded_ids:
+                        s_time = time_adjustments.get(key_id, p.proposed_start_time or "")
+                        # Estimate end time
+                        dur = p.duration_minutes or 30
+                        e_time = ""
+                        if s_time:
+                            try:
+                                s_dt = datetime.strptime(s_time, "%H:%M")
+                                e_time = (s_dt + timedelta(minutes=dur)).strftime("%H:%M")
+                            except ValueError:
+                                pass
+                        time_str = format_time_range(s_time, e_time)
+                        timeline_items.append({
+                            "time": time_str,
+                            "title": p.reason,
+                            "badge": " `[PROPOSED]`",
+                            "sort_key": s_time or "99:99",
+                        })
+
+                timeline_items.sort(key=lambda x: x["sort_key"])
+                for item in timeline_items:
+                    st.write(f"- **{item['time']}**: {item['title']}{item['badge']}")
+
+        with tab_unsch:
+            st.markdown("#### Unscheduled Activities")
+            if not res.unscheduled_activities:
+                st.success("🎉 All candidate activities were successfully scheduled!")
+            else:
+                for u in res.unscheduled_activities:
+                    with st.container(border=True):
+                        st.markdown(f"**{u.title}** ({u.duration_minutes} min · {u.priority.capitalize()} priority)")
+                        st.write(f"Reason: _{u.reason}_")
+
+            st.markdown("#### Solver Diagnostics")
+            st.json(res.diagnostics.to_dict())
+
+        st.divider()
+
+        # Action Buttons
+        act_c1, act_c2, act_c3 = st.columns([3, 2, 2])
+        with act_c1:
+            approve_disabled = (len(diag.conflicts) > 0) or (len(proposals) == 0)
+            if st.button("✅ Approve & Apply Schedule", type="primary", disabled=approve_disabled, use_container_width=True):
+                # Prepare final proposals
+                final_proposals: list[ScheduleProposal] = []
+                for p in proposals:
+                    key_id = p.occurrence_id if p.occurrence_id is not None else -p.task_id
+                    if key_id in excluded_ids:
+                        continue
+                    adjusted_start = time_adjustments.get(key_id, p.proposed_start_time)
+                    dur = p.duration_minutes or 30
+                    adjusted_end = p.proposed_end_time
+                    if adjusted_start:
+                        try:
+                            s_dt = datetime.strptime(adjusted_start, "%H:%M")
+                            adjusted_end = (s_dt + timedelta(minutes=dur)).strftime("%H:%M")
+                        except ValueError:
+                            pass
+
+                    final_proposals.append(
+                        ScheduleProposal(
+                            task_id=p.task_id,
+                            occurrence_id=p.occurrence_id,
+                            proposed_date=p.proposed_date,
+                            proposed_start_time=adjusted_start,
+                            proposed_end_time=adjusted_end,
+                            duration_minutes=dur,
+                            priority=p.priority,
+                            reason=p.reason,
+                            is_fixed=p.is_fixed,
+                        )
+                    )
+
+                # Revalidate against fresh DB state (Exercise 06)
+                is_valid, rejection_errors = validate_proposals_against_current_db(final_proposals)
+                if not is_valid:
+                    st.error("Stale schedule rejected! Underlying database state changed:")
+                    for err in rejection_errors:
+                        st.error(f"- {err}")
+                else:
+                    try:
+                        written = apply_proposals(final_proposals)
+                        st.session_state["smart_planner_applied_msg"] = f"🎉 Successfully applied {written} schedule proposal(s) to {plan_date}!"
+                        st.session_state.pop("smart_planner_result", None)
+                        st.session_state.pop("smart_planner_proposals", None)
+                        st.session_state.pop("smart_planner_excluded", None)
+                        st.session_state.pop("smart_planner_time_adjustments", None)
+                        st.rerun()
+                    except ValueError as e:
+                        st.error(f"Failed to apply proposals: {str(e)}")
+
+        with act_c2:
+            if st.button("🔄 Regenerate", use_container_width=True):
+                st.session_state.pop("smart_planner_result", None)
+                st.rerun()
+
+        with act_c3:
+            if st.button("❌ Discard Proposals", use_container_width=True):
+                st.session_state.pop("smart_planner_result", None)
+                st.session_state.pop("smart_planner_proposals", None)
+                st.session_state.pop("smart_planner_excluded", None)
+                st.session_state.pop("smart_planner_time_adjustments", None)
+                st.rerun()
