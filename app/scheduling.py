@@ -28,14 +28,14 @@ class ScheduleProposal:
     """
 
     task_id: int
-    occurrence_id: Optional[int]       # None when proposing a brand-new slot
-    proposed_date: str                 # YYYY-MM-DD
-    proposed_start_time: Optional[str] # HH:MM (None = unscheduled)
-    proposed_end_time: Optional[str]   # HH:MM (None = unscheduled)
-    duration_minutes: Optional[int]    # planned duration
-    priority: str                      # low / medium / high
-    reason: str                        # human-readable explanation
-    is_fixed: bool = False             # True = anchor that cannot be moved
+    occurrence_id: Optional[int] = None       # None when proposing a brand-new slot
+    proposed_date: str = ""                   # YYYY-MM-DD
+    proposed_start_time: Optional[str] = None # HH:MM (None = unscheduled)
+    proposed_end_time: Optional[str] = None   # HH:MM (None = unscheduled)
+    duration_minutes: Optional[int] = None    # planned duration
+    priority: str = "medium"                  # low / medium / high
+    reason: str = ""                          # human-readable explanation
+    is_fixed: bool = False                    # True = anchor that cannot be moved
     earliest_start_time: Optional[str] = None
     latest_end_time: Optional[str] = None
 
@@ -414,6 +414,10 @@ def reschedule_occurrence(
         # Keep original_date anchor if it exists, otherwise anchor to current scheduled_date
         original_date = row["original_date"] or row["scheduled_date"]
 
+        target_is_fixed = is_fixed if is_fixed is not None else bool(row["is_fixed"] if "is_fixed" in row.keys() else False)
+        if target_is_fixed and start_time is None:
+            raise ValueError("Fixed activities require a valid scheduled time.")
+
         fixed_val = None
         if is_fixed is not None:
             fixed_val = 1 if is_fixed else 0
@@ -530,18 +534,32 @@ def apply_proposals(
                     except (ValueError, TypeError):
                         raise ValueError(f"Invalid proposal end time: {p.proposed_end_time}")
 
+                if p.is_fixed and not p.proposed_start_time:
+                    raise ValueError("Fixed activities require a valid scheduled time.")
+
                 if p.occurrence_id is not None:
                     # Verify occurrence exists and is pending
                     row = conn.execute(
-                        "SELECT id, status FROM task_occurrences WHERE id = ?",
+                        "SELECT id, status, is_fixed, scheduled_date, start_time, end_time FROM task_occurrences WHERE id = ?",
                         (p.occurrence_id,),
                     ).fetchone()
                     if row is None:
                         raise ValueError(f"Occurrence {p.occurrence_id} does not exist.")
-                    if row["status"] != "pending":
+                    if row["status"] in ("completed", "skipped"):
                         raise ValueError(
                             f"Cannot reschedule {row['status']} occurrence {p.occurrence_id}."
                         )
+                    if row["is_fixed"]:
+                        date_changed = (p.proposed_date != row["scheduled_date"])
+                        time_changed = bool(p.proposed_start_time and p.proposed_start_time != row["start_time"])
+                        end_changed = bool(p.proposed_end_time and p.proposed_end_time != row["end_time"])
+                        if date_changed or time_changed or end_changed:
+                            raise ValueError(f"Fixed activity cannot be moved by schedule proposals (occurrence {p.occurrence_id}).")
+
+                    final_fixed = p.is_fixed if p.is_fixed is not None else bool(row["is_fixed"])
+                    final_start = p.proposed_start_time or row["start_time"]
+                    if final_fixed and not final_start:
+                        raise ValueError("Fixed activities require a valid scheduled time.")
 
                     cursor = conn.execute(
                         """
@@ -570,13 +588,32 @@ def apply_proposals(
                 else:
                     # Verify task exists and is active
                     task_row = conn.execute(
-                        "SELECT id, is_active FROM tasks WHERE id = ?",
+                        "SELECT id, is_active, is_fixed, preferred_time FROM tasks WHERE id = ?",
                         (p.task_id,),
                     ).fetchone()
                     if task_row is None:
                         raise ValueError(f"Task {p.task_id} does not exist.")
                     if not task_row["is_active"]:
                         raise ValueError(f"Cannot schedule inactive task {p.task_id}.")
+
+                    existing = conn.execute(
+                        "SELECT id, status, is_fixed, scheduled_date, start_time, end_time FROM task_occurrences WHERE task_id = ? AND scheduled_date = ?",
+                        (p.task_id, p.proposed_date),
+                    ).fetchone()
+                    if existing is not None:
+                        if existing["status"] in ("completed", "skipped"):
+                            raise ValueError(
+                                f"Cannot reschedule {existing['status']} occurrence for task {p.task_id} on {p.proposed_date}."
+                            )
+                        if existing["is_fixed"]:
+                            time_changed = bool(p.proposed_start_time and p.proposed_start_time != existing["start_time"])
+                            end_changed = bool(p.proposed_end_time and p.proposed_end_time != existing["end_time"])
+                            if time_changed or end_changed:
+                                raise ValueError(f"Fixed activity cannot be moved by schedule proposals (task {p.task_id} on {p.proposed_date}).")
+
+                    final_fixed = p.is_fixed or bool(task_row["is_fixed"])
+                    if final_fixed and not p.proposed_start_time:
+                        raise ValueError("Fixed activities require a valid scheduled time.")
 
                     cursor = conn.execute(
                         """

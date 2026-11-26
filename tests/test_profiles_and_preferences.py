@@ -562,3 +562,302 @@ class TestPlanningContext:
         assert parsed["planning_date"] == target.isoformat()
         assert parsed["profile"]["roles"] == ["freelancer"]
         assert len(parsed["fixed_commitments"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Part 08B: Completeness Audit & Scheduling Constraints Tests
+# ---------------------------------------------------------------------------
+
+
+class TestPart08BAudit:
+
+    def test_explicit_job_seeker_role(self, db_path):
+        prof = UserProfile(
+            display_name="Job Hunter",
+            roles=["job_seeker"],
+            short_term_objectives="Land Python role",
+            long_term_objectives="Principal Architect",
+            timezone="UTC",
+        )
+        saved = save_profile(prof, db_path=db_path)
+        assert "job_seeker" in saved.roles
+
+        fetched = get_profile(db_path=db_path)
+        assert "job_seeker" in fetched.roles
+        assert fetched.display_name == "Job Hunter"
+
+    def test_separate_short_and_long_term_objectives(self, db_path):
+        prof = UserProfile(
+            display_name="Dev",
+            roles=["employed_professional"],
+            short_term_objectives="Complete Part 08B by Friday",
+            long_term_objectives="Launch SaaS product in 2 years",
+        )
+        save_profile(prof, db_path=db_path)
+
+        fetched = get_profile(db_path=db_path)
+        assert fetched.short_term_objectives == "Complete Part 08B by Friday"
+        assert fetched.long_term_objectives == "Launch SaaS product in 2 years"
+
+    def test_preferences_focus_and_break_parameters(self, db_path):
+        prefs = PlanningPreferences(
+            wake_up_time="06:30",
+            bedtime="22:30",
+            max_productive_minutes_per_day=450,
+            max_continuous_focus_duration=75,
+            min_break_duration=20,
+            preferred_transition_buffer=15,
+        )
+        save_preferences(prefs, db_path=db_path)
+
+        fetched = get_preferences(db_path=db_path)
+        assert fetched.max_productive_minutes_per_day == 450
+        assert fetched.max_continuous_focus_duration == 75
+        assert fetched.min_break_duration == 20
+        assert fetched.preferred_transition_buffer == 15
+
+    def test_goal_parameters_completeness(self, db_path):
+        gc = GoalCreate(
+            title="Master Cloud Architecture",
+            description="AWS Solutions Architect",
+            category="Career",
+            priority="high",
+            target_minutes_per_week=480,
+            deadline="2026-12-31",
+            preferred_days=[0, 2, 4],
+        )
+        goal = create_goal(gc, db_path=db_path)
+        assert goal.priority == "high"
+        assert goal.target_minutes_per_week == 480
+        assert goal.deadline == "2026-12-31"
+        assert goal.preferred_days == [0, 2, 4]
+
+        fetched = get_goal(goal.id, db_path=db_path)
+        assert fetched is not None
+        assert fetched.priority == "high"
+        assert fetched.target_minutes_per_week == 480
+        assert fetched.deadline == "2026-12-31"
+        assert fetched.preferred_days == [0, 2, 4]
+
+    def test_focus_periods_not_deducted_from_available_time(self, db_path):
+        target = date(2026, 11, 16)
+        # 16 hours waking (07:00 to 23:00 = 960 min)
+        save_preferences(
+            PlanningPreferences(
+                wake_up_time="07:00",
+                bedtime="23:00",
+                lunch_start_time=None,
+                dinner_start_time=None,
+                max_productive_minutes_per_day=960,
+                preferred_focus_periods=["morning", "afternoon", "evening"],
+            ),
+            db_path=db_path,
+        )
+        # Even with 3 focus periods configured, available time is NOT reduced by them
+        avail = get_available_planning_minutes(target, db_path=db_path)
+        assert avail == 960
+
+    def test_existing_flexible_tasks_not_counted_twice_in_workload(self, db_path):
+        monday = date(2026, 11, 16)
+        # Create goal with 300 min/week target
+        goal = create_goal(
+            GoalCreate(title="Cloud Study", target_minutes_per_week=300),
+            db_path=db_path,
+        )
+        # Create task linked to that goal with 120 min duration
+        task = create_task(
+            TaskCreate(
+                title="Study Chapter 1",
+                task_type="one_time",
+                start_date=monday.isoformat(),
+                preferred_time="10:00",
+                estimated_minutes=120,
+                goal_id=goal.id,
+            ),
+            db_path=db_path,
+        )
+        workload = check_workload_overload(monday, db_path=db_path)
+        # Scheduled flexible minutes is 120
+        assert workload["scheduled_flexible_minutes"] == 120
+        # Scheduled towards goal is 120
+        assert workload["scheduled_goal_minutes"] == 120
+        # Remaining goal target is 180 (300 - 120)
+        assert workload["remaining_goal_targets_minutes"] == 180
+        # Total demand = 0 fixed + 120 scheduled flexible + 180 remaining goal = 300 min (NOT 420!)
+        assert workload["total_demand_minutes"] == 300
+
+    def test_daily_productive_time_limit_respected(self, db_path):
+        target = date(2026, 11, 16)
+        save_preferences(
+            PlanningPreferences(
+                wake_up_time="06:00",
+                bedtime="23:00",
+                max_productive_minutes_per_day=360,
+            ),
+            db_path=db_path,
+        )
+        assert get_available_planning_minutes(target, db_path=db_path) == 360
+
+    def test_fixed_activity_cannot_be_moved_by_proposals(self, db_path):
+        target = date(2026, 11, 16)
+        task = create_task(
+            TaskCreate(
+                title="Doctor Appointment",
+                is_fixed=True,
+                preferred_time="10:00",
+                estimated_minutes=60,
+                task_type="one_time",
+                start_date=target.isoformat(),
+            ),
+            db_path=db_path,
+        )
+        occs = get_occurrences(target, db_path=db_path)
+        occ_id = occs[0]["id"]
+
+        # Attempt to move the fixed occurrence to 14:00 on the same day
+        proposal = ScheduleProposal(
+            occurrence_id=occ_id,
+            task_id=task.id,
+            proposed_date=target.isoformat(),
+            proposed_start_time="14:00",
+            proposed_end_time="15:00",
+        )
+        with pytest.raises(ValueError, match="Fixed activity cannot be moved"):
+            apply_proposals([proposal], db_path=db_path)
+
+        # Attempt to move to a different date
+        proposal_diff_date = ScheduleProposal(
+            occurrence_id=occ_id,
+            task_id=task.id,
+            proposed_date="2026-11-17",
+            proposed_start_time="10:00",
+            proposed_end_time="11:00",
+        )
+        with pytest.raises(ValueError, match="Fixed activity cannot be moved"):
+            apply_proposals([proposal_diff_date], db_path=db_path)
+
+    def test_fixed_activity_requires_valid_scheduled_time(self, db_path):
+        # Attempt to create fixed task without preferred_time
+        with pytest.raises(ValueError, match="Fixed activities require a valid scheduled time"):
+            create_task(
+                TaskCreate(
+                    title="Unscheduled Fixed",
+                    is_fixed=True,
+                    preferred_time=None,
+                ),
+                db_path=db_path,
+            )
+
+        # Attempt proposal with is_fixed=True and no start time
+        with pytest.raises(ValueError, match="Fixed activities require a valid scheduled time"):
+            apply_proposals(
+                [
+                    ScheduleProposal(
+                        task_id=999,
+                        proposed_date="2026-11-16",
+                        proposed_start_time=None,
+                        is_fixed=True,
+                    )
+                ],
+                db_path=db_path,
+            )
+
+    def test_completed_and_skipped_occurrences_cannot_be_rescheduled(self, db_path):
+        target = date(2026, 11, 16)
+        task = create_task(
+            TaskCreate(
+                title="Review RFC",
+                preferred_time="10:00",
+                estimated_minutes=60,
+                task_type="one_time",
+                start_date=target.isoformat(),
+            ),
+            db_path=db_path,
+        )
+        occs = get_occurrences(target, db_path=db_path)
+        occ_id = occs[0]["id"]
+
+        from app.history import complete_occurrence, skip_occurrence
+        complete_occurrence(occ_id, db_path=db_path)
+
+        proposal = ScheduleProposal(
+            occurrence_id=occ_id,
+            task_id=task.id,
+            proposed_date=target.isoformat(),
+            proposed_start_time="11:00",
+            proposed_end_time="12:00",
+        )
+        with pytest.raises(ValueError, match="Cannot reschedule completed occurrence"):
+            apply_proposals([proposal], db_path=db_path)
+
+        # Test skipped with another occurrence
+        task2 = create_task(
+            TaskCreate(
+                title="Review Design",
+                preferred_time="15:00",
+                estimated_minutes=30,
+                task_type="one_time",
+                start_date=target.isoformat(),
+            ),
+            db_path=db_path,
+        )
+        occs2 = get_occurrences(target, db_path=db_path)
+        occ2 = [o for o in occs2 if o["task_id"] == task2.id][0]
+        skip_occurrence(occ2["id"], db_path=db_path)
+
+        proposal2 = ScheduleProposal(
+            occurrence_id=occ2["id"],
+            task_id=task2.id,
+            proposed_date=target.isoformat(),
+            proposed_start_time="16:00",
+            proposed_end_time="16:30",
+        )
+        with pytest.raises(ValueError, match="Cannot reschedule skipped occurrence"):
+            apply_proposals([proposal2], db_path=db_path)
+
+    def test_planning_context_builder_is_read_only(self, db_path):
+        target = date(2026, 11, 16)
+        save_profile(UserProfile(display_name="Tester"), db_path=db_path)
+        save_preferences(PlanningPreferences(), db_path=db_path)
+        create_task(
+            TaskCreate(
+                title="Test Task",
+                task_type="one_time",
+                start_date=target.isoformat(),
+                preferred_time="09:00",
+                estimated_minutes=30,
+            ),
+            db_path=db_path,
+        )
+
+        from app.database import get_connection
+
+        def get_all_counts():
+            conn = get_connection(db_path)
+            try:
+                tables = ["tasks", "task_occurrences", "goals", "user_profile", "planning_preferences", "availability_windows"]
+                return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+            finally:
+                conn.close()
+
+        counts_before = get_all_counts()
+        ctx = build_planning_context(target, db_path=db_path)
+        counts_after = get_all_counts()
+
+        assert counts_before == counts_after
+        assert isinstance(ctx, PlanningContext)
+
+    def test_planning_context_distinguishes_hard_constraints_from_soft_preferences(self, db_path):
+        target = date(2026, 11, 16)
+        ctx = build_planning_context(target, db_path=db_path)
+
+        constraints = ctx.scheduling_constraints
+        assert "hard_constraints" in constraints
+        assert "soft_preferences" in constraints
+        assert "hard_constraints_details" in constraints
+        assert "soft_preferences_details" in constraints
+
+        assert constraints["hard_constraints_details"]["fixed_activities_locked"] is True
+        assert constraints["hard_constraints_details"]["immutable_completed_or_skipped"] is True
+        assert "lunch" in constraints["soft_preferences_details"]["meal_breaks"]
+

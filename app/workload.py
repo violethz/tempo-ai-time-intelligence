@@ -42,8 +42,10 @@ def get_available_planning_minutes(target_date: date, db_path=None) -> int:
 
     If availability windows are defined for target_date.weekday(), sums the
     non-overlapping duration of available windows.
-    If no windows are configured for that day, falls back to preferences
-    (capped by max_productive_minutes_per_day and waking minutes).
+    If no windows are configured for that day, falls back to gross waking minutes
+    minus routine meal breaks (lunch + dinner), capped by max_productive_minutes_per_day.
+
+    Preferred focus periods are NOT deducted from available planning time.
     """
     weekday = target_date.weekday()
     windows = get_availability_windows(weekday=weekday, db_path=db_path)
@@ -61,8 +63,21 @@ def get_available_planning_minutes(target_date: date, db_path=None) -> int:
         window_minutes = sum(e - s for s, e in merged)
         return min(window_minutes, prefs.max_productive_minutes_per_day, waking_minutes)
 
-    # Fallback to general daily limit bounded by waking time
-    return min(prefs.max_productive_minutes_per_day, waking_minutes)
+    # When no specific availability windows are defined, deduct routine meal breaks
+    # from waking minutes before capping by max_productive_minutes_per_day.
+    meal_intervals = []
+    if prefs.lunch_start_time and prefs.lunch_duration_minutes:
+        s = _time_to_minutes(prefs.lunch_start_time)
+        meal_intervals.append((s, s + prefs.lunch_duration_minutes))
+    if prefs.dinner_start_time and prefs.dinner_duration_minutes:
+        s = _time_to_minutes(prefs.dinner_start_time)
+        meal_intervals.append((s, s + prefs.dinner_duration_minutes))
+
+    merged_meals = _merge_intervals(meal_intervals)
+    meal_minutes = sum(e - s for s, e in merged_meals)
+    net_waking_minutes = max(0, waking_minutes - meal_minutes)
+
+    return min(net_waking_minutes, prefs.max_productive_minutes_per_day)
 
 
 def get_weekly_available_planning_minutes(start_of_week: date, db_path=None) -> int:
@@ -180,54 +195,86 @@ def check_workload_overload(start_of_week: date, db_path=None) -> dict[str, Any]
     """Validate weekly feasibility and calculate workload overload indicators.
 
     Returns:
-        dict containing capacity, fixed commitment minutes, goal targets,
-        unallocated capacity, and feasibility warning messages.
+        dict containing capacity, fixed commitment minutes, flexible scheduled minutes,
+        goal targets, unallocated capacity, and feasibility warning messages.
     """
     end_of_week = start_of_week + timedelta(days=6)
     weekly_capacity = get_weekly_available_planning_minutes(start_of_week, db_path=db_path)
 
-    # Fixed commitments across the week (merged per day)
+    # Fixed and flexible scheduled commitments across the week (merged per day)
     total_fixed_minutes = 0
+    total_scheduled_flexible_minutes = 0
+
     for day_offset in range(7):
         d = start_of_week + timedelta(days=day_offset)
         total_fixed_minutes += get_fixed_commitments_minutes(d, db_path=db_path)
 
-    total_goal_targets = get_total_weekly_goal_targets(db_path=db_path)
+        occs = get_occurrences(d, db_path=db_path)
+        flex_occs = [
+            o for o in occs
+            if o["status"] != "skipped"
+            and not bool(o["is_fixed"])
+        ]
+        scheduled_intervals = []
+        unscheduled_minutes = 0
+        for o in flex_occs:
+            if o["start_time"] and o["end_time"]:
+                scheduled_intervals.append((_time_to_minutes(o["start_time"]), _time_to_minutes(o["end_time"])))
+            elif o["estimated_minutes"]:
+                unscheduled_minutes += o["estimated_minutes"]
 
-    # Effective capacity left for flexible goal work
-    remaining_capacity_for_goals = max(0, weekly_capacity - total_fixed_minutes)
-    unallocated_capacity = max(0, remaining_capacity_for_goals - total_goal_targets)
-    overload_amount = max(0, (total_fixed_minutes + total_goal_targets) - weekly_capacity)
-
-    warnings: list[str] = []
-    if overload_amount > 0:
-        warnings.append(
-            f"Workload overload detected: Planned commitments ({total_fixed_minutes} min fixed + "
-            f"{total_goal_targets} min goals = {total_fixed_minutes + total_goal_targets} min) "
-            f"exceed total weekly capacity ({weekly_capacity} min) by {overload_amount} minutes "
-            f"({overload_amount / 60:.1f} hours)."
-        )
+        day_flex = sum(e - s for s, e in _merge_intervals(scheduled_intervals)) + unscheduled_minutes
+        total_scheduled_flexible_minutes += day_flex
 
     # Individual goal check
     active_goals = list_goals(active_only=True, db_path=db_path)
     goal_details = []
     for g in active_goals:
         scheduled = get_scheduled_minutes_for_goal(g.id, start_of_week, end_of_week, db_path=db_path)
+        rem = max(0, g.target_minutes_per_week - scheduled)
         goal_details.append({
             "goal_id": g.id,
             "title": g.title,
             "target_minutes": g.target_minutes_per_week,
             "scheduled_minutes": scheduled,
+            "remaining_target_minutes": rem,
             "fulfillment_pct": (scheduled / g.target_minutes_per_week * 100) if g.target_minutes_per_week > 0 else 100.0,
         })
+
+    total_goal_targets = sum(g.target_minutes_per_week for g in active_goals)
+    scheduled_goal_minutes = sum(d["scheduled_minutes"] for d in goal_details)
+    remaining_goal_targets = sum(d["remaining_target_minutes"] for d in goal_details)
+
+    # Total demand accounts for fixed commitments, already scheduled flexible tasks,
+    # plus remaining unfulfilled goal targets (avoiding double-counting).
+    total_demand_minutes = total_fixed_minutes + total_scheduled_flexible_minutes + remaining_goal_targets
+    total_scheduled_minutes = total_fixed_minutes + total_scheduled_flexible_minutes
+
+    remaining_capacity_for_goals = max(0, weekly_capacity - total_scheduled_minutes)
+    unallocated_capacity = max(0, weekly_capacity - total_demand_minutes)
+    overload_amount = max(0, total_demand_minutes - weekly_capacity)
+
+    warnings: list[str] = []
+    if overload_amount > 0:
+        warnings.append(
+            f"Workload overload detected: Planned demand ({total_fixed_minutes} min fixed + "
+            f"{total_scheduled_flexible_minutes} min flexible scheduled + {remaining_goal_targets} min remaining goals = "
+            f"{total_demand_minutes} min) exceeds total weekly capacity ({weekly_capacity} min) by {overload_amount} minutes "
+            f"({overload_amount / 60:.1f} hours)."
+        )
 
     return {
         "start_of_week": start_of_week.isoformat(),
         "end_of_week": end_of_week.isoformat(),
         "weekly_capacity_minutes": weekly_capacity,
         "fixed_commitments_minutes": total_fixed_minutes,
+        "scheduled_flexible_minutes": total_scheduled_flexible_minutes,
+        "total_scheduled_minutes": total_scheduled_minutes,
         "remaining_capacity_for_goals": remaining_capacity_for_goals,
         "total_goal_targets_minutes": total_goal_targets,
+        "scheduled_goal_minutes": scheduled_goal_minutes,
+        "remaining_goal_targets_minutes": remaining_goal_targets,
+        "total_demand_minutes": total_demand_minutes,
         "unallocated_capacity_minutes": unallocated_capacity,
         "overload_amount_minutes": overload_amount,
         "is_overloaded": overload_amount > 0,
@@ -338,8 +385,41 @@ def build_planning_context(target_date: date, db_path=None) -> PlanningContext:
         },
         scheduling_constraints={
             "configured_daily_capacity_minutes": daily_available_min,
-            "hard_constraints": ["fixed_commitments_cannot_be_moved", "respect_availability_windows"],
-            "soft_preferences": ["prefer_focus_periods", "insert_buffers_between_tasks"],
+            "hard_constraints": [
+                "fixed_commitments_cannot_be_moved",
+                "respect_availability_windows",
+                "respect_earliest_start_and_latest_end_times",
+                "completed_or_skipped_cannot_be_rescheduled",
+            ],
+            "soft_preferences": [
+                "prefer_focus_periods",
+                "insert_buffers_between_tasks",
+                "avoid_scheduling_during_meal_breaks",
+                "respect_max_continuous_focus_duration",
+            ],
+            "hard_constraints_details": {
+                "fixed_activities_locked": True,
+                "availability_windows_enforced": True,
+                "task_time_bounds_enforced": True,
+                "immutable_completed_or_skipped": True,
+            },
+            "soft_preferences_details": {
+                "preferred_focus_periods": prefs.preferred_focus_periods,
+                "max_productive_minutes_per_day": prefs.max_productive_minutes_per_day,
+                "max_continuous_focus_duration_minutes": prefs.max_continuous_focus_duration,
+                "min_break_duration_minutes": prefs.min_break_duration,
+                "buffer_minutes_between_tasks": prefs.preferred_transition_buffer,
+                "meal_breaks": {
+                    "lunch": {
+                        "start_time": prefs.lunch_start_time,
+                        "duration_minutes": prefs.lunch_duration_minutes,
+                    },
+                    "dinner": {
+                        "start_time": prefs.dinner_start_time,
+                        "duration_minutes": prefs.dinner_duration_minutes,
+                    },
+                },
+            },
         },
         fixed_commitments=fixed_commitments,
         flexible_tasks=flexible_tasks,

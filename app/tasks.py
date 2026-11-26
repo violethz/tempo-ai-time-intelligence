@@ -139,6 +139,10 @@ def validate_task(data: TaskCreate) -> None:
         if data.earliest_start_time > data.latest_end_time:
             raise ValueError("Earliest start time cannot be later than latest end time.")
 
+    if data.is_fixed:
+        if not data.preferred_time:
+            raise ValueError("Fixed activities require a valid scheduled time (preferred_time).")
+
     if data.deadline is not None:
         try:
             if "T" in data.deadline:
