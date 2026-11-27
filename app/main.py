@@ -57,6 +57,8 @@ from app.scheduling import (
 from app.tasks import archive_task, create_task, delete_task, get_task, update_task
 from app.timeline import (
     compute_integrated_daily_timeline,
+    format_duration_display,
+    get_daily_schedule_view_items,
     render_preferences_summary_bar,
     render_routine_card,
 )
@@ -636,32 +638,164 @@ if nav_selection == "Daily Schedule":
                 if st.button("Archive", key=f"archive_{occ_id}", icon=":material/inventory_2:", use_container_width=True):
                     confirm_archive_task(task_id, occurrence["title"])
 
-    # Separate scheduled vs unscheduled (Ex02)
-    combined_items = timeline_data["combined_timeline"]
+    # -----------------------------------------------------------------------
+    # 📅 Daily Schedule — visual timeline matching daily-schedule.png
+    # -----------------------------------------------------------------------
+    prefs = get_preferences()
+    view_items = get_daily_schedule_view_items(selected_date, occurrences, prefs=prefs)
     unscheduled = [o for o in occurrences if not o["start_time"]]
-    occs_by_id = {o["id"]: o for o in occurrences}
 
-    st.subheader("Daily schedule")
+    st.markdown("### 📅 Daily Schedule")
+    st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Activity &nbsp;&nbsp; 🟠 Fixed activity")
 
-    if not combined_items and not unscheduled:
+    # Inject CSS for left-border cards
+    st.html("""
+    <style>
+    .ds-row { display: flex; align-items: flex-start; padding: 6px 0; }
+    .ds-time { min-width: 90px; color: #9ca3af; font-size: 0.85rem; padding-top: 4px; }
+    .ds-card { border-left: 3px solid var(--bar-color, #64748b); padding-left: 12px; flex: 1; }
+    .ds-card .ds-title { font-weight: 600; font-size: 0.95rem; margin: 0; }
+    .ds-card .ds-subtitle { color: #9ca3af; font-size: 0.8rem; margin: 2px 0 0 0; }
+    </style>
+    """)
+
+    if not view_items and not unscheduled:
         st.info("No routine blocks or tasks scheduled for this date.")
     else:
-        if combined_items:
-            st.caption(f"⏰ **Integrated Timeline** — routine blocks, fixed appointments, and flexible tasks")
-            for item in combined_items:
-                if item.get("is_routine"):
-                    render_routine_card(item)
-                else:
-                    occ_id = item.get("occurrence_id")
-                    occ = occs_by_id.get(occ_id)
-                    if occ:
-                        render_occurrence_card(occ, overlaps=item.get("overlaps_with"))
+        for item in view_items:
+            item_type = item.get("type", "")
+            is_routine = item.get("is_routine", False)
+            bar_color = item.get("bar_color", "#64748b")
+            time_str = item.get("time_str", "")
+            title = item.get("title", "")
+            subtitle = item.get("subtitle", "")
 
+            if is_routine:
+                # Routine items: time + card, no action buttons
+                st.html(f"""
+                <div class="ds-row">
+                    <div class="ds-time">{time_str}</div>
+                    <div class="ds-card" style="--bar-color: {bar_color};">
+                        <p class="ds-title">{title}</p>
+                        <p class="ds-subtitle">{subtitle}</p>
+                    </div>
+                </div>
+                """)
+            else:
+                # Activity / Fixed activity: time + card + action icons
+                occ = item.get("occurrence", {})
+                occ_id = occ.get("id")
+                task_id = occ.get("task_id")
+                status = item.get("status", "pending")
+                is_fixed = item.get("is_fixed", False)
+
+                col_time, col_card, col_actions = st.columns([1.2, 5, 1.5])
+
+                with col_time:
+                    st.markdown(f"<span style='color:#9ca3af;font-size:0.85rem'>{time_str}</span>",
+                                unsafe_allow_html=True)
+
+                with col_card:
+                    st.html(f"""
+                    <div class="ds-card" style="--bar-color: {bar_color};">
+                        <p class="ds-title">{title}</p>
+                        <p class="ds-subtitle">{subtitle}</p>
+                    </div>
+                    """)
+
+                with col_actions:
+                    if occ_id is not None:
+                        act_cols = st.columns([1, 1])
+                        with act_cols[0]:
+                            if status == "completed":
+                                if st.button("", key=f"ds_done_{occ_id}",
+                                             icon=":material/check_circle:",
+                                             type="primary"):
+                                    run_status_action(reopen_occurrence, occ_id)
+                            elif status == "skipped":
+                                if st.button("", key=f"ds_skip_{occ_id}",
+                                             icon=":material/skip_next:",
+                                             type="primary"):
+                                    run_status_action(reopen_occurrence, occ_id)
+                            else:
+                                if st.button("", key=f"ds_complete_{occ_id}",
+                                             icon=":material/radio_button_unchecked:"):
+                                    run_status_action(complete_occurrence, occ_id)
+
+                        with act_cols[1]:
+                            with st.popover("⋮", use_container_width=True):
+                                if status == "pending":
+                                    if st.button("Complete", key=f"pop_comp_{occ_id}",
+                                                 icon=":material/check:"):
+                                        run_status_action(complete_occurrence, occ_id)
+                                    if st.button("Skip", key=f"pop_skip_{occ_id}",
+                                                 icon=":material/skip_next:"):
+                                        run_status_action(skip_occurrence, occ_id)
+                                elif status == "completed":
+                                    if st.button("Reopen", key=f"pop_reopen_{occ_id}",
+                                                 icon=":material/undo:"):
+                                        run_status_action(reopen_occurrence, occ_id)
+                                elif status == "skipped":
+                                    if st.button("Reopen", key=f"pop_reopen2_{occ_id}",
+                                                 icon=":material/undo:"):
+                                        run_status_action(reopen_occurrence, occ_id)
+
+                                if st.button("Edit", key=f"pop_edit_{occ_id}",
+                                             icon=":material/edit:"):
+                                    edit_task_dialog(task_id)
+
+                                if status == "pending":
+                                    if st.button("Reschedule", key=f"pop_resched_{occ_id}",
+                                                 icon=":material/schedule:"):
+                                        reschedule_occurrence_dialog(
+                                            occurrence_id=occ_id,
+                                            task_title=occ.get("title", title),
+                                            current_date=occ.get("scheduled_date"),
+                                            current_start=occ.get("start_time"),
+                                            current_duration=occ.get("estimated_minutes") or 30,
+                                            current_is_fixed=is_fixed,
+                                        )
+
+                                if st.button("Delete", key=f"pop_del_{occ_id}",
+                                             icon=":material/delete:"):
+                                    confirm_delete_task(task_id, occ.get("title", title))
+
+                                if st.button("Archive", key=f"pop_arch_{occ_id}",
+                                             icon=":material/inventory_2:"):
+                                    confirm_archive_task(task_id, occ.get("title", title))
+
+                                if is_fixed:
+                                    st.caption("🔒 Fixed appointment")
+
+        # Unscheduled tasks section
         if unscheduled:
-            st.markdown("---")
+            st.divider()
             st.caption(f"📋 **Unscheduled Tasks** — {len(unscheduled)} task{'s' if len(unscheduled) != 1 else ''}")
             for occurrence in unscheduled:
                 render_occurrence_card(occurrence)
+
+        # Bottom metrics footer matching daily-schedule.png
+        st.divider()
+        scheduled_productive_min = sum(
+            item.get("duration_minutes", 0)
+            for item in view_items
+            if not item.get("is_routine", False)
+        )
+        fc1, fc2 = st.columns(2)
+        with fc1:
+            st.caption("Wake-up time")
+            st.markdown(f"**{prefs.wake_up_time or '08:00'}**")
+        with fc2:
+            st.caption("Bedtime")
+            st.markdown(f"**{prefs.bedtime or '22:00'}**")
+
+        fc3, fc4 = st.columns(2)
+        with fc3:
+            st.caption("Scheduled activities")
+            st.markdown(f"**{format_duration_display(scheduled_productive_min)}**")
+        with fc4:
+            st.caption("Daily productive limit")
+            st.markdown(f"**{format_duration_display(prefs.max_productive_minutes_per_day or 480)}**")
 
     # -----------------------------------------------------------------------
     # Add a new task Form

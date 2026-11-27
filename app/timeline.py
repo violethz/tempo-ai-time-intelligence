@@ -391,3 +391,179 @@ def render_routine_card(item: dict[str, Any]) -> None:
         st.caption(f"&nbsp;&nbsp;&nbsp;&nbsp;⏱️ **{st_t} – {et_t}** ({dur}m) &nbsp;·&nbsp; _{title}_")
 
 
+def format_duration_display(minutes: int) -> str:
+    """Format minutes into human-friendly duration matching the UI mockup (e.g. '7h 30m', '8 hours')."""
+    if minutes <= 0:
+        return "0 min"
+    hours = minutes // 60
+    mins = minutes % 60
+    if hours > 0 and mins == 0:
+        return f"{hours} hour" if hours == 1 else f"{hours} hours"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins} min"
+
+
+def get_daily_schedule_view_items(
+    target_date: date,
+    occurrences: list[dict[str, Any] | Any],
+    prefs: PlanningPreferences | None = None,
+    db_path=None,
+) -> list[dict[str, Any]]:
+    """Build the clean chronological display stream matching daily-schedule.png.
+
+    Includes:
+    - Wake up (at wake_up_time, e.g. 06:30)
+    - Activities (with blue bar for flexible, orange bar for fixed)
+    - Breaks (between daytime activities when gap >= 5m)
+    - Lunch (e.g. 12:00–13:00)
+    - Dinner (e.g. 18:00–19:00)
+    - Bedtime (at bedtime, e.g. 23:00)
+    """
+    if prefs is None:
+        prefs = get_preferences(db_path=db_path)
+
+    wake_time = prefs.wake_up_time or "08:00"
+    bed_time = prefs.bedtime or "22:00"
+    wake_m = _time_to_minutes(wake_time)
+    bed_m = _time_to_minutes(bed_time)
+
+    items: list[dict[str, Any]] = []
+
+    # 1. Wake up marker
+    items.append({
+        "type": "routine_marker",
+        "time_str": wake_time,
+        "title": "Wake up",
+        "subtitle": "From Planning Preferences",
+        "bar_color": "#64748b",
+        "sort_m": wake_m - 0.1,
+        "is_routine": True,
+    })
+
+    # 2. Lunch break
+    lunch_start = prefs.lunch_start_time
+    lunch_dur = prefs.lunch_duration_minutes or 0
+    lunch_s_m = _time_to_minutes(lunch_start) if lunch_start else -1
+    lunch_e_m = lunch_s_m + lunch_dur if lunch_start and lunch_dur > 0 else -1
+
+    if lunch_start and lunch_dur > 0:
+        items.append({
+            "type": "routine_meal",
+            "time_str": f"{lunch_start}–{_minutes_to_time(lunch_e_m)}",
+            "title": "Lunch",
+            "subtitle": "From Planning Preferences",
+            "bar_color": "#64748b",
+            "sort_m": lunch_s_m,
+            "duration_minutes": lunch_dur,
+            "is_routine": True,
+        })
+
+    # 3. Dinner break
+    dinner_start = prefs.dinner_start_time
+    dinner_dur = prefs.dinner_duration_minutes or 0
+    dinner_s_m = _time_to_minutes(dinner_start) if dinner_start else -1
+    dinner_e_m = dinner_s_m + dinner_dur if dinner_start and dinner_dur > 0 else -1
+
+    if dinner_start and dinner_dur > 0:
+        items.append({
+            "type": "routine_meal",
+            "time_str": f"{dinner_start}–{_minutes_to_time(dinner_e_m)}",
+            "title": "Dinner",
+            "subtitle": "From Planning Preferences",
+            "bar_color": "#64748b",
+            "sort_m": dinner_s_m,
+            "duration_minutes": dinner_dur,
+            "is_routine": True,
+        })
+
+    # 4. Bedtime marker
+    items.append({
+        "type": "routine_marker",
+        "time_str": bed_time,
+        "title": "Bedtime",
+        "subtitle": "From Planning Preferences",
+        "bar_color": "#64748b",
+        "sort_m": bed_m + 0.1,
+        "is_routine": True,
+    })
+
+    # 5. Scheduled Activities
+    scheduled_occs = []
+    for occ in occurrences:
+        row = dict(occ) if not isinstance(occ, dict) else occ
+        st_val = row.get("start_time")
+        et_val = row.get("end_time")
+        if st_val:
+            s_m = _time_to_minutes(st_val)
+            dur = row.get("estimated_minutes") or 30
+            e_m = _time_to_minutes(et_val) if et_val else s_m + dur
+            scheduled_occs.append({
+                "occurrence": row,
+                "start_m": s_m,
+                "end_m": e_m,
+                "start_time": st_val,
+                "end_time": et_val or _minutes_to_time(e_m),
+                "duration": dur,
+            })
+
+    scheduled_occs.sort(key=lambda x: x["start_m"])
+
+    # Insert activities and breaks between consecutive activities
+    for i, act in enumerate(scheduled_occs):
+        row = act["occurrence"]
+        is_fixed = bool(row.get("is_fixed", False))
+        title = row.get("title", "Task")
+        dur = act["duration"]
+        time_str = f"{act['start_time']}–{act['end_time']}"
+
+        if is_fixed:
+            subtitle = f"{dur} min · Fixed appointment"
+            bar_color = "#f59e0b"  # Orange
+            item_type = "fixed"
+        else:
+            subtitle = f"{dur} min"
+            bar_color = "#3b82f6"  # Blue
+            item_type = "activity"
+
+        items.append({
+            "type": item_type,
+            "time_str": time_str,
+            "title": title,
+            "subtitle": subtitle,
+            "bar_color": bar_color,
+            "sort_m": act["start_m"],
+            "occurrence": row,
+            "is_routine": False,
+            "is_fixed": is_fixed,
+            "status": row.get("status", "pending"),
+            "duration_minutes": dur,
+        })
+
+        # Check gap to next activity for break insertion
+        if i < len(scheduled_occs) - 1:
+            next_act = scheduled_occs[i + 1]
+            gap_s = act["end_m"]
+            gap_e = next_act["start_m"]
+            gap_dur = gap_e - gap_s
+
+            if gap_dur >= 5:
+                is_lunch_gap = (lunch_s_m != -1 and abs(gap_s - lunch_s_m) <= 5 and abs(gap_e - lunch_e_m) <= 5)
+                is_dinner_gap = (dinner_s_m != -1 and abs(gap_s - dinner_s_m) <= 5 and abs(gap_e - dinner_e_m) <= 5)
+                if not is_lunch_gap and not is_dinner_gap:
+                    items.append({
+                        "type": "break",
+                        "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
+                        "title": "Break",
+                        "subtitle": f"{gap_dur} min",
+                        "bar_color": "#64748b",
+                        "sort_m": gap_s + 0.05,
+                        "is_routine": True,
+                        "duration_minutes": gap_dur,
+                    })
+
+    items.sort(key=lambda x: x["sort_m"])
+    return items
+
+
+
