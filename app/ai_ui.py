@@ -35,6 +35,11 @@ from app.optimizer import (
 )
 from app.profiles import get_preferences, get_profile
 from app.recurrence import generate_occurrences
+from app.timeline import (
+    compute_integrated_daily_timeline,
+    render_preferences_summary_bar,
+    render_routine_card,
+)
 from app.usage import estimate_cost, get_api_usage_summary, get_recent_api_calls
 from app.workload import build_planning_context
 
@@ -297,82 +302,62 @@ def render_ai_planner_page(db_path=None) -> None:
 
     # Chronological Schedule View
     st.write("#### 🗓️ Optimized Daily Timeline")
-    
-    # Merge fixed commitments, completed, and proposals chronologically
-    timeline_items = []
-    for f in ctx.fixed_commitments:
-        if f.get("status") != "skipped" and f.get("start_time") and f.get("end_time"):
-            timeline_items.append({
-                "type": "fixed",
-                "title": f.get("title"),
-                "start": f["start_time"],
-                "end": f["end_time"],
-                "duration": f.get("estimated_minutes", 0),
-                "badge": "🔒 Fixed Commitment",
-                "color": "#e0e0e0",
-            })
 
-    for c in ctx.completed_and_skipped:
-        if c.get("status") == "completed" and c.get("start_time") and c.get("end_time"):
-            timeline_items.append({
-                "type": "completed",
-                "title": c.get("title"),
-                "start": c["start_time"],
-                "end": c["end_time"],
-                "duration": c.get("estimated_minutes", 0),
-                "badge": "✅ Completed",
-                "color": "#d4edda",
-            })
-
+    # Generate integrated timeline with routine blocks and proposals (Part 10B)
+    active_props = [p for p in opt_res.proposed_schedule if p.proposed_start_time]
     time_edits = st.session_state.get("ai_planner_manual_time_edits", {})
 
-    for p in opt_res.proposed_schedule:
-        if p.proposed_start_time:
-            key_id = f"prop_{p.task_id}_{p.occurrence_id}"
-            current_start = time_edits.get(key_id, p.proposed_start_time)
-            badge = "✨ AI Recommendation" if p.task_id < 0 else "🔄 Existing Flexible Task"
-            timeline_items.append({
-                "type": "proposal",
-                "proposal": p,
-                "key_id": key_id,
-                "title": getattr(p, "title", f"Activity #{p.task_id}"),
-                "start": current_start,
-                "end": p.proposed_end_time,
-                "duration": p.duration_minutes,
-                "badge": badge,
-                "reason": p.reason,
-            })
+    for p in active_props:
+        key_id = f"prop_{p.task_id}_{p.occurrence_id}"
+        if key_id in time_edits:
+            p.proposed_start_time = time_edits[key_id]
+            dur = p.duration_minutes or 30
+            try:
+                dt_s = datetime.strptime(time_edits[key_id], "%H:%M")
+                p.proposed_end_time = (dt_s + timedelta(minutes=dur)).strftime("%H:%M")
+            except ValueError:
+                pass
 
-    timeline_items.sort(key=lambda x: (x["start"] or "99:99", x["title"]))
+    fixed_and_completed = [
+        f for f in ctx.fixed_commitments if f.get("status") != "skipped"
+    ] + [
+        c for c in ctx.completed_and_skipped if c.get("status") == "completed"
+    ]
+    tl_data = compute_integrated_daily_timeline(selected_date, active_props + fixed_and_completed, db_path=db_path)
 
-    # Render Timeline Items
-    for item in timeline_items:
-        with st.container():
-            if item["type"] in ("fixed", "completed"):
+    for item in tl_data["combined_timeline"]:
+        if item.get("is_routine"):
+            render_routine_card(item)
+        elif item.get("type") in ("fixed_commitment", "completed"):
+            with st.container(border=True):
                 st.markdown(
-                    f"**{item['start']} – {item['end']}** ({item['duration']}m) | "
-                    f"**{item['title']}** `{item['badge']}`"
+                    f"**{item['start_time']} – {item['end_time']}** ({item['duration_minutes']}m) | "
+                    f"**{item['title']}** `{item.get('badge', '')}`"
                 )
-            else:
-                p = item["proposal"]
+                if item.get("overlaps_with"):
+                    st.caption(f"⚠️ *Overlaps with routine: {', '.join(item['overlaps_with'])}*")
+        else:
+            key_id = f"prop_{item.get('task_id')}_{item.get('occurrence_id')}"
+            badge = "✨ AI Recommendation" if (item.get("task_id") or 0) < 0 else "🔄 Existing Flexible Task"
+            with st.container(border=True):
                 col_t1, col_t2, col_t3 = st.columns([1.5, 3.5, 1])
                 with col_t1:
                     new_st = st.text_input(
                         "Start (HH:MM)",
-                        value=item["start"] or "",
-                        key=f"edit_st_{item['key_id']}",
+                        value=item["start_time"] or "",
+                        key=f"edit_st_{key_id}",
                         label_visibility="collapsed",
                     )
-                    if new_st != item["start"]:
+                    if new_st != item["start_time"]:
                         if "ai_planner_manual_time_edits" not in st.session_state:
                             st.session_state["ai_planner_manual_time_edits"] = {}
-                        st.session_state["ai_planner_manual_time_edits"][item["key_id"]] = new_st
+                        st.session_state["ai_planner_manual_time_edits"][key_id] = new_st
                 with col_t2:
-                    st.markdown(f"**{item['title']}** `{item['badge']}`")
-                    if item.get("reason"):
-                        st.caption(item["reason"])
+                    st.markdown(f"**{item['title']}** `{badge}`")
+                    if item.get("overlaps_with"):
+                        st.caption(f"⚠️ *Overlaps with routine: {', '.join(item['overlaps_with'])}*")
                 with col_t3:
-                    st.write(f"⏱️ {item['duration']}m")
+                    st.write(f"⏱️ {item['duration_minutes']}m")
 
     # Unscheduled activities display
     if opt_res.unscheduled_activities:

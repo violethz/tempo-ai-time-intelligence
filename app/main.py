@@ -7,6 +7,12 @@ Run with:
 import streamlit as st
 from datetime import date, datetime, time, timedelta
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from app.database import initialize_database
 from app.goals import (
     archive_goal,
@@ -49,6 +55,11 @@ from app.scheduling import (
     reschedule_occurrence,
 )
 from app.tasks import archive_task, create_task, delete_task, get_task, update_task
+from app.timeline import (
+    compute_integrated_daily_timeline,
+    render_preferences_summary_bar,
+    render_routine_card,
+)
 from app.workload import build_planning_context, check_workload_overload
 
 st.set_page_config(page_title="Tempo - Personal AI Time Manager", layout="wide")
@@ -158,6 +169,10 @@ if nav_selection == "Daily Schedule":
             )
             if st.button("I've reviewed the conflicts"):
                 st.success("Conflicts acknowledged. Your schedule remains unchanged.")
+
+    # Visual Integration of Planning Preferences (Part 10B)
+    timeline_data = compute_integrated_daily_timeline(selected_date, occurrences)
+    render_preferences_summary_bar(timeline_data)
 
     # -----------------------------------------------------------------------
     # Dialogs
@@ -530,7 +545,7 @@ if nav_selection == "Daily Schedule":
 
     goals_by_id = {g.id: g.title for g in list_goals(active_only=False)}
 
-    def render_occurrence_card(occurrence):
+    def render_occurrence_card(occurrence, overlaps=None):
         occ_id = occurrence["id"]
         task_id = occurrence["task_id"]
         status = occurrence["status"]
@@ -575,6 +590,8 @@ if nav_selection == "Daily Schedule":
             with info_col:
                 st.markdown(f"**{title}**")
                 st.caption(" · ".join(meta))
+                if overlaps:
+                    st.caption(f"⚠️ *Overlaps with protected routine: {', '.join(overlaps)}*")
 
             with badge_col:
                 with st.container(key=f"badge_{occ_id}"):
@@ -620,22 +637,29 @@ if nav_selection == "Daily Schedule":
                     confirm_archive_task(task_id, occurrence["title"])
 
     # Separate scheduled vs unscheduled (Ex02)
-    scheduled = [o for o in occurrences if o["start_time"]]
+    combined_items = timeline_data["combined_timeline"]
     unscheduled = [o for o in occurrences if not o["start_time"]]
+    occs_by_id = {o["id"]: o for o in occurrences}
 
     st.subheader("Daily schedule")
 
-    if not occurrences:
-        st.info("No tasks scheduled for this date.")
+    if not combined_items and not unscheduled:
+        st.info("No routine blocks or tasks scheduled for this date.")
     else:
-        if scheduled:
-            st.caption(f"⏰ **Timeline** — {len(scheduled)} scheduled task{'s' if len(scheduled) != 1 else ''}")
-            for occurrence in scheduled:
-                render_occurrence_card(occurrence)
+        if combined_items:
+            st.caption(f"⏰ **Integrated Timeline** — routine blocks, fixed appointments, and flexible tasks")
+            for item in combined_items:
+                if item.get("is_routine"):
+                    render_routine_card(item)
+                else:
+                    occ_id = item.get("occurrence_id")
+                    occ = occs_by_id.get(occ_id)
+                    if occ:
+                        render_occurrence_card(occ, overlaps=item.get("overlaps_with"))
 
         if unscheduled:
             st.markdown("---")
-            st.caption(f"📋 **Unscheduled** — {len(unscheduled)} task{'s' if len(unscheduled) != 1 else ''}")
+            st.caption(f"📋 **Unscheduled Tasks** — {len(unscheduled)} task{'s' if len(unscheduled) != 1 else ''}")
             for occurrence in unscheduled:
                 render_occurrence_card(occurrence)
 
@@ -1283,50 +1307,31 @@ elif nav_selection == "Smart Planner":
             with col_before:
                 st.markdown("##### 📅 Current Schedule (Before)")
                 cur_occs = get_occurrences(plan_date)
-                if not cur_occs:
+                cur_tl = compute_integrated_daily_timeline(plan_date, cur_occs)
+                if not cur_tl["combined_timeline"]:
                     st.write("_No occurrences currently scheduled for this date._")
                 else:
-                    for o in cur_occs:
-                        time_str = format_time_range(o["start_time"], o["end_time"]) or "Unscheduled"
-                        fixed_tag = " `[FIXED]`" if bool(o["is_fixed"]) else ""
-                        st.write(f"- **{time_str}**: {o['title']} ({o['priority']}){fixed_tag}")
+                    for item in cur_tl["combined_timeline"]:
+                        if item.get("is_routine"):
+                            render_routine_card(item)
+                        else:
+                            fixed_tag = " `[FIXED]`" if bool(item.get("is_fixed")) else " `[FLEXIBLE]`"
+                            st.write(f"- **{item['start_time']}–{item['end_time']}**: {item['title']} ({item.get('priority', 'medium')}){fixed_tag}")
 
             with col_after:
                 st.markdown("##### 🚀 Proposed Schedule (After)")
-                # Show fixed activities + active proposals
-                timeline_items = []
-                for f in ctx.fixed_commitments:
-                    timeline_items.append({
-                        "time": format_time_range(f.get("start_time"), f.get("end_time")),
-                        "title": f.get("title", ""),
-                        "badge": " `[FIXED]`",
-                        "sort_key": f.get("start_time") or "99:99",
-                    })
-
-                for p in proposals:
-                    key_id = p.occurrence_id if p.occurrence_id is not None else -p.task_id
-                    if key_id not in excluded_ids:
-                        s_time = time_adjustments.get(key_id, p.proposed_start_time or "")
-                        # Estimate end time
-                        dur = p.duration_minutes or 30
-                        e_time = ""
-                        if s_time:
-                            try:
-                                s_dt = datetime.strptime(s_time, "%H:%M")
-                                e_time = (s_dt + timedelta(minutes=dur)).strftime("%H:%M")
-                            except ValueError:
-                                pass
-                        time_str = format_time_range(s_time, e_time)
-                        timeline_items.append({
-                            "time": time_str,
-                            "title": p.reason,
-                            "badge": " `[PROPOSED]`",
-                            "sort_key": s_time or "99:99",
-                        })
-
-                timeline_items.sort(key=lambda x: x["sort_key"])
-                for item in timeline_items:
-                    st.write(f"- **{item['time']}**: {item['title']}{item['badge']}")
+                active_props = [
+                    p for p in proposals
+                    if (p.occurrence_id if p.occurrence_id is not None else -p.task_id) not in excluded_ids
+                ]
+                fixed_occs = [o for o in cur_occs if o.get("is_fixed")]
+                prop_tl = compute_integrated_daily_timeline(plan_date, active_props + fixed_occs)
+                for item in prop_tl["combined_timeline"]:
+                    if item.get("is_routine"):
+                        render_routine_card(item)
+                    else:
+                        fixed_tag = " `[FIXED]`" if bool(item.get("is_fixed")) else " `[PROPOSED]`"
+                        st.write(f"- **{item['start_time']}–{item['end_time']}**: {item['title']}{fixed_tag}")
 
         with tab_unsch:
             st.markdown("#### Unscheduled Activities")
