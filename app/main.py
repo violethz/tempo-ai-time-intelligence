@@ -150,7 +150,7 @@ if nav_selection == "Daily Schedule":
     selected_date = st.sidebar.date_input("Select a date", value=date.today())
 
     generate_occurrences(selected_date, selected_date)
-    occurrences = get_occurrences(selected_date)
+    occurrences = [dict(o) for o in get_occurrences(selected_date)]
 
     total_tasks = len(occurrences)
     completed_tasks = sum(1 for o in occurrences if o["status"] == "completed")
@@ -821,7 +821,7 @@ if nav_selection == "Daily Schedule":
     # -----------------------------------------------------------------------
     prefs = get_preferences()
     view_items = get_daily_schedule_view_items(selected_date, occurrences, prefs=prefs)
-    unscheduled = [o for o in occurrences if not o["start_time"]]
+    unscheduled = [dict(o) if not isinstance(o, dict) else o for o in occurrences if not o.get("start_time")]
 
     col_hdr_l, col_hdr_r = st.columns([4, 2])
     with col_hdr_l:
@@ -1747,7 +1747,7 @@ elif nav_selection == "Smart Planner":
             col_before, col_after = st.columns(2)
             with col_before:
                 st.markdown("##### 📅 Current Schedule (Before)")
-                cur_occs = get_occurrences(plan_date)
+                cur_occs = [dict(o) if not isinstance(o, dict) else o for o in get_occurrences(plan_date)]
                 cur_tl = compute_integrated_daily_timeline(plan_date, cur_occs)
                 if not cur_tl["combined_timeline"]:
                     st.write("_No occurrences currently scheduled for this date._")
