@@ -322,7 +322,24 @@ def optimize_daily_schedule(
     prod_prefs = planning_context.productivity_preferences
     max_productive_min = prod_prefs.get("max_productive_minutes_per_day", 480)
     buffer_min = prod_prefs.get("preferred_transition_buffer", 0) if config.respect_buffers else 0
+    min_break = prod_prefs.get("min_break_duration", 15)
     max_continuous_focus = prod_prefs.get("max_continuous_focus_duration", 90)
+
+    # Productive fixed and completed minutes count toward daily productive limit (Exercise 00 audit)
+    existing_productive_min = 0
+    for f in planning_context.fixed_commitments:
+        if f.get("status") != "skipped" and f.get("start_time") and f.get("end_time"):
+            dur = f.get("estimated_minutes") or (_time_to_minutes(f["end_time"]) - _time_to_minutes(f["start_time"]))
+            if dur > 0:
+                existing_productive_min += dur
+
+    for c in planning_context.completed_and_skipped:
+        if c.get("status") == "completed" and c.get("start_time") and c.get("end_time"):
+            dur = c.get("estimated_minutes") or (_time_to_minutes(c["end_time"]) - _time_to_minutes(c["start_time"]))
+            if dur > 0:
+                existing_productive_min += dur
+
+    effective_max_productive = max(0, max_productive_min - existing_productive_min)
 
     # Preferred focus periods (Exercise 04, 05)
     preferred_focus = prod_prefs.get("preferred_focus_periods", ["morning"])
@@ -419,6 +436,7 @@ def optimize_daily_schedule(
             "duration": dur,
             "priority": task_item.get("priority", "medium"),
             "category": task_item.get("category", "general"),
+            "is_focus": is_focus_task,
             "earliest_m": earliest_m,
             "latest_m": latest_m,
             "orig_start": orig_start,
@@ -453,11 +471,23 @@ def optimize_daily_schedule(
 
         total_weight = base_prio_weight + bonus_weight
 
-        # Goal contribution weight
+        # Goal contribution weight (scaled by remaining target, Exercise 00 audit)
         goal_id = c.get("goal_id")
         if goal_id and goal_id in active_goals_by_id:
-            total_weight += weights.get("goal_linked", 350)
             g = active_goals_by_id[goal_id]
+            base_goal_wt = weights.get("goal_linked", 350)
+            target_min = g.get("target_weekly_minutes") or g.get("target_minutes") or 0
+            current_min = g.get("current_weekly_minutes") or g.get("current_minutes") or 0
+            if target_min > 0:
+                rem = max(0, target_min - current_min)
+                if rem > 0:
+                    scale = min(1.0, rem / target_min)
+                    total_weight += int(base_goal_wt * scale)
+                else:
+                    total_weight += int(base_goal_wt * 0.1)
+            else:
+                total_weight += base_goal_wt
+
             if target_d.weekday() in g.get("preferred_days", []):
                 total_weight += weights.get("goal_preferred_day", 200)
 
@@ -498,20 +528,27 @@ def optimize_daily_schedule(
     if no_overlap_intervals:
         model.AddNoOverlap(no_overlap_intervals)
 
-    # Inter-activity transition buffers (Exercise 04)
-    if buffer_min > 0 and len(candidate_vars) > 1:
+    # Inter-activity transition buffers and consecutive focus limits (Exercise 04, 00 audit)
+    if len(candidate_vars) > 1:
         for i in range(len(candidate_vars)):
             for j in range(i + 1, len(candidate_vars)):
                 c_i = candidate_vars[i]
                 c_j = candidate_vars[j]
                 b_ij = model.NewBoolVar(f"before_{i}_{j}")
-                # If b_ij and both present: c_j starts after c_i ends + buffer
-                model.Add(c_j["start"] >= c_i["end"] + buffer_min).OnlyEnforceIf([b_ij, c_i["presence"], c_j["presence"]])
-                # If not b_ij and both present: c_i starts after c_j ends + buffer
-                model.Add(c_i["start"] >= c_j["end"] + buffer_min).OnlyEnforceIf([b_ij.Not(), c_i["presence"], c_j["presence"]])
+
+                # Determine minimum separation gap
+                gap = buffer_min
+                # If both are focus tasks and combined duration exceeds continuous limit:
+                if (c_i["candidate"]["is_focus"] and c_j["candidate"]["is_focus"] and
+                        (c_i["candidate"]["duration"] + c_j["candidate"]["duration"] > max_continuous_focus)):
+                    gap = max(gap, min_break)
+
+                if gap > 0:
+                    model.Add(c_j["start"] >= c_i["end"] + gap).OnlyEnforceIf([b_ij, c_i["presence"], c_j["presence"]])
+                    model.Add(c_i["start"] >= c_j["end"] + gap).OnlyEnforceIf([b_ij.Not(), c_i["presence"], c_j["presence"]])
 
     if productive_durations:
-        model.Add(sum(productive_durations) <= max_productive_min)
+        model.Add(sum(productive_durations) <= effective_max_productive)
 
     if objective_terms:
         model.Maximize(sum(objective_terms))
@@ -590,6 +627,21 @@ def optimize_daily_schedule(
                         reason="Lower priority or excluded due to capacity / productive limits.",
                     )
                 )
+                # Unselected existing flexible activities generate an unschedule proposal (Exercise 00 audit)
+                if c["orig_start"] is not None and config.allow_moving_flexible_activities:
+                    proposed_schedule.append(
+                        ScheduleProposal(
+                            task_id=c["task_id"],
+                            occurrence_id=c["occurrence_id"],
+                            proposed_date=target_date_str,
+                            proposed_start_time=None,
+                            proposed_end_time=None,
+                            duration_minutes=c["duration"],
+                            priority=c["priority"],
+                            reason="Unscheduled by Smart Planner to make room for higher-value activities.",
+                            is_fixed=False,
+                        )
+                    )
     else:
         # If solver found no solution, all candidates are unscheduled
         for item in candidate_vars:
@@ -604,6 +656,20 @@ def optimize_daily_schedule(
                     reason=f"Solver status {status_name}: could not be scheduled.",
                 )
             )
+            if c["orig_start"] is not None and config.allow_moving_flexible_activities:
+                proposed_schedule.append(
+                    ScheduleProposal(
+                        task_id=c["task_id"],
+                        occurrence_id=c["occurrence_id"],
+                        proposed_date=target_date_str,
+                        proposed_start_time=None,
+                        proposed_end_time=None,
+                        duration_minutes=c["duration"],
+                        priority=c["priority"],
+                        reason="Unscheduled by Smart Planner (solver found no feasible solution).",
+                        is_fixed=False,
+                    )
+                )
 
     # 8. Sort proposed schedule chronologically
     proposed_schedule.sort(key=lambda p: (p.proposed_start_time or "99:99", p.task_id))
@@ -630,7 +696,7 @@ def optimize_daily_schedule(
                     f"Conflict detected between interval {s1}–{e1} and {s2}–{e2}."
                 )
 
-    remaining_cap = max(0, planning_context.remaining_available_capacity - planned_minutes)
+    remaining_cap = max(0, min(planning_context.remaining_available_capacity - planned_minutes, effective_max_productive - planned_minutes))
 
     return OptimizationResult(
         solver_status=status_name,
@@ -706,3 +772,99 @@ def validate_proposals_against_current_db(
         conn.close()
 
     return len(errors) == 0, errors
+
+
+def validate_manual_proposals(
+    proposals: list[ScheduleProposal | dict[str, Any]],
+    planning_context: PlanningContext,
+) -> tuple[bool, list[str]]:
+    """Validate manual proposal adjustments against fixed commitments, working hours,
+    and mutual overlaps before approval (Exercise 00 audit).
+
+    Returns:
+        (is_valid, list of issues)
+    """
+    issues: list[str] = []
+
+    # 1. Gather protected intervals from planning context
+    fixed_intervals: list[tuple[int, int, str]] = []
+    for f in planning_context.fixed_commitments:
+        if f.get("status") != "skipped" and f.get("start_time") and f.get("end_time"):
+            fs = _time_to_minutes(f["start_time"])
+            fe = _time_to_minutes(f["end_time"])
+            fixed_intervals.append((fs, fe, f.get("title", "Fixed activity")))
+
+    completed_intervals: list[tuple[int, int, str]] = []
+    for c in planning_context.completed_and_skipped:
+        if c.get("status") == "completed" and c.get("start_time") and c.get("end_time"):
+            cs = _time_to_minutes(c["start_time"])
+            ce = _time_to_minutes(c["end_time"])
+            completed_intervals.append((cs, ce, c.get("title", "Completed activity")))
+
+    routine = planning_context.routine_preferences
+    waking_s = _time_to_minutes(routine.get("wake_up_time", "08:00"))
+    sleep_s = _time_to_minutes(routine.get("bedtime", "22:00"))
+
+    active_proposals: list[tuple[int, int, str, int | None]] = []
+
+    for idx, p in enumerate(proposals):
+        p_dict = p if isinstance(p, dict) else {
+            "task_id": p.task_id,
+            "occurrence_id": p.occurrence_id,
+            "start_time": p.proposed_start_time,
+            "end_time": p.proposed_end_time,
+            "duration": p.duration_minutes,
+            "is_fixed": p.is_fixed,
+        }
+        st = p_dict.get("start_time") or p_dict.get("proposed_start_time")
+        et = p_dict.get("end_time") or p_dict.get("proposed_end_time")
+        dur = p_dict.get("duration") or p_dict.get("duration_minutes") or 0
+        title = p_dict.get("title") or f"Activity #{p_dict.get('task_id', idx + 1)}"
+
+        if not st:
+            continue
+
+        if not et:
+            issues.append(f"Proposed activity '{title}' has a start time but is missing an end time.")
+            continue
+
+        ps = _time_to_minutes(st)
+        pe = _time_to_minutes(et)
+
+        if ps >= pe:
+            issues.append(f"Proposed activity '{title}' start time ({st}) must be before end time ({et}).")
+            continue
+
+        if dur > 0 and (pe - ps) != dur:
+            issues.append(f"Proposed activity '{title}' duration ({pe - ps}m) does not match expected duration ({dur}m).")
+
+        if ps < waking_s:
+            issues.append(f"Proposed activity '{title}' ({st}) starts before wake-up time ({routine.get('wake_up_time', '08:00')}).")
+        if pe > sleep_s:
+            issues.append(f"Proposed activity '{title}' ({et}) ends after bedtime ({routine.get('bedtime', '22:00')}).")
+
+        for fs, fe, f_title in fixed_intervals:
+            if _intervals_overlap(ps, pe, fs, fe):
+                issues.append(
+                    f"Proposed activity '{title}' ({st}–{et}) conflicts with fixed commitment '{f_title}' ({_minutes_to_time(fs)}–{_minutes_to_time(fe)})."
+                )
+
+        for cs, ce, c_title in completed_intervals:
+            if _intervals_overlap(ps, pe, cs, ce):
+                issues.append(
+                    f"Proposed activity '{title}' ({st}–{et}) conflicts with completed activity '{c_title}' ({_minutes_to_time(cs)}–{_minutes_to_time(ce)})."
+                )
+
+        active_proposals.append((ps, pe, title, p_dict.get("task_id")))
+
+    for i in range(len(active_proposals)):
+        for j in range(i + 1, len(active_proposals)):
+            ps1, pe1, title1, _ = active_proposals[i]
+            ps2, pe2, title2, _ = active_proposals[j]
+            if _intervals_overlap(ps1, pe1, ps2, pe2):
+                issues.append(
+                    f"Mutual conflict detected between '{title1}' ({_minutes_to_time(ps1)}–{_minutes_to_time(pe1)}) and '{title2}' ({_minutes_to_time(ps2)}–{_minutes_to_time(pe2)})."
+                )
+
+    return len(issues) == 0, issues
+
