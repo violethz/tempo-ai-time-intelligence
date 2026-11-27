@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     is_fixed            INTEGER NOT NULL DEFAULT 0 CHECK (is_fixed IN (0, 1)),
     earliest_start_time TEXT,   -- HH:MM (for flexible tasks)
     latest_end_time     TEXT,   -- HH:MM (for flexible tasks)
-    goal_id             INTEGER REFERENCES goals (id) ON DELETE SET NULL
+    goal_id             INTEGER REFERENCES goals (id) ON DELETE SET NULL,
+    is_unplanned        INTEGER NOT NULL DEFAULT 0 CHECK (is_unplanned IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS task_occurrences (
@@ -187,6 +188,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE tasks ADD COLUMN latest_end_time TEXT")
     if "goal_id" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN goal_id INTEGER REFERENCES goals (id) ON DELETE SET NULL")
+    if "is_unplanned" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN is_unplanned INTEGER NOT NULL DEFAULT 0 CHECK (is_unplanned IN (0, 1))")
 
     # Task occurrences migrations
     cursor_occ = conn.execute("PRAGMA table_info(task_occurrences)")

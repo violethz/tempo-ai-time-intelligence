@@ -220,9 +220,10 @@ def create_task(
                     is_fixed,
                     earliest_start_time,
                     latest_end_time,
-                    goal_id
+                    goal_id,
+                    is_unplanned
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     data.title.strip(),
@@ -241,6 +242,7 @@ def create_task(
                     data.earliest_start_time,
                     data.latest_end_time,
                     data.goal_id,
+                    1 if getattr(data, "is_unplanned", False) else 0,
                 ),
             )
 
@@ -447,6 +449,29 @@ def archive_task(
         if task:
             reconcile_task_occurrences(task, db_path)
 
+    finally:
+        conn.close()
+
+
+def delete_occurrence(
+    occurrence_id: int,
+    db_path=None,
+) -> None:
+    """Permanently delete a single occurrence and its history without deleting the parent task."""
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM task_occurrences
+                WHERE id = ?
+                """,
+                (occurrence_id,),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    f"Occurrence {occurrence_id} does not exist."
+                )
     finally:
         conn.close()
 

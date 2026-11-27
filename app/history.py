@@ -7,13 +7,43 @@ from datetime import datetime
 from app.database import get_connection
 
 
+def _validate_time_format(time_str: str | None) -> None:
+    """Validate that a string is in HH:MM format."""
+    if time_str is None:
+        return
+    try:
+        parts = time_str.split(":")
+        if len(parts) != 2:
+            raise ValueError
+        h, m = int(parts[0]), int(parts[1])
+        if not (0 <= h < 24 and 0 <= m < 60):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError(f"Time '{time_str}' must be in HH:MM format.")
+
+
 def complete_occurrence(
     occurrence_id: int,
     actual_minutes: int | None = None,
     notes: str | None = None,
+    actual_start: str | None = None,
+    actual_end: str | None = None,
     db_path=None,
 ) -> None:
-    """Mark an occurrence as completed and record its history."""
+    """Mark an occurrence as completed and record its history.
+    
+    Accepts optional actual_minutes, notes, actual_start (HH:MM), and actual_end (HH:MM).
+    """
+
+    if actual_start is not None:
+        _validate_time_format(actual_start)
+    if actual_end is not None:
+        _validate_time_format(actual_end)
+
+    if actual_minutes is None and actual_start is not None and actual_end is not None:
+        sm = int(actual_start[:2]) * 60 + int(actual_start[3:5])
+        em = int(actual_end[:2]) * 60 + int(actual_end[3:5])
+        actual_minutes = (em - sm) if em >= sm else (1440 - sm + em)
 
     if actual_minutes is not None:
         if type(actual_minutes) is not int or actual_minutes < 0:
@@ -62,14 +92,158 @@ def complete_occurrence(
                 """
                 INSERT INTO task_history (
                     occurrence_id,
+                    actual_start,
+                    actual_end,
                     actual_minutes,
                     notes
                 )
-                VALUES (?, ?, ?)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (occurrence_id, actual_minutes, notes),
+                (occurrence_id, actual_start, actual_end, actual_minutes, notes),
             )
 
+    finally:
+        conn.close()
+
+
+def update_occurrence_history(
+    occurrence_id: int,
+    actual_minutes: int | None = None,
+    notes: str | None = None,
+    actual_start: str | None = None,
+    actual_end: str | None = None,
+    db_path=None,
+) -> None:
+    """Update or insert actual completion history for an occurrence."""
+    if actual_start is not None:
+        _validate_time_format(actual_start)
+    if actual_end is not None:
+        _validate_time_format(actual_end)
+
+    if actual_minutes is None and actual_start is not None and actual_end is not None:
+        sm = int(actual_start[:2]) * 60 + int(actual_start[3:5])
+        em = int(actual_end[:2]) * 60 + int(actual_end[3:5])
+        actual_minutes = (em - sm) if em >= sm else (1440 - sm + em)
+
+    if actual_minutes is not None:
+        if type(actual_minutes) is not int or actual_minutes < 0:
+            raise ValueError("Actual minutes must be a non-negative integer.")
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            occ = conn.execute(
+                "SELECT id, status FROM task_occurrences WHERE id = ?",
+                (occurrence_id,),
+            ).fetchone()
+            if occ is None:
+                raise ValueError(f"Occurrence {occurrence_id} does not exist.")
+
+            conn.execute(
+                """
+                INSERT INTO task_history (
+                    occurrence_id, actual_start, actual_end, actual_minutes, notes
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(occurrence_id) DO UPDATE SET
+                    actual_start = excluded.actual_start,
+                    actual_end = excluded.actual_end,
+                    actual_minutes = excluded.actual_minutes,
+                    notes = excluded.notes
+                """,
+                (occurrence_id, actual_start, actual_end, actual_minutes, notes),
+            )
+    finally:
+        conn.close()
+
+
+def record_unplanned_activity(
+    title: str,
+    target_date: str,
+    duration_minutes: int,
+    category: str = "general",
+    priority: str = "medium",
+    start_time: str | None = None,
+    end_time: str | None = None,
+    notes: str | None = None,
+    goal_id: int | None = None,
+    db_path=None,
+) -> int:
+    """Retrospectively log an unplanned activity as a completed task with actual history.
+    
+    Returns the ID of the created task_occurrence.
+    """
+    if not title or not title.strip():
+        raise ValueError("Title cannot be empty.")
+    if duration_minutes < 0:
+        raise ValueError("Duration must be non-negative.")
+
+    if start_time is not None:
+        _validate_time_format(start_time)
+    if end_time is not None:
+        _validate_time_format(end_time)
+
+    if start_time is not None and end_time is None and duration_minutes > 0:
+        sm = int(start_time[:2]) * 60 + int(start_time[3:5])
+        em = (sm + duration_minutes) % 1440
+        end_time = f"{em // 60:02d}:{em % 60:02d}"
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            # 1. Create task marked as unplanned
+            cur = conn.execute(
+                """
+                INSERT INTO tasks (
+                    title, description, category, priority, estimated_minutes,
+                    task_type, recurrence_rule, created_at, is_active,
+                    start_date, end_date, is_fixed, goal_id, is_unplanned
+                ) VALUES (?, ?, ?, ?, ?, 'one_time', 'none', ?, 1, ?, ?, 0, ?, 1)
+                """,
+                (
+                    title.strip(),
+                    notes,
+                    category,
+                    priority,
+                    duration_minutes,
+                    now_iso,
+                    target_date,
+                    target_date,
+                    goal_id,
+                ),
+            )
+            task_id = cur.lastrowid
+
+            # 2. Create completed occurrence
+            occ_cur = conn.execute(
+                """
+                INSERT INTO task_occurrences (
+                    task_id, scheduled_date, start_time, end_time, status,
+                    completed_at, original_date, is_fixed
+                ) VALUES (?, ?, ?, ?, 'completed', ?, ?, 0)
+                """,
+                (
+                    task_id,
+                    target_date,
+                    start_time,
+                    end_time,
+                    now_iso,
+                    target_date,
+                ),
+            )
+            occ_id = occ_cur.lastrowid
+
+            # 3. Create task_history
+            conn.execute(
+                """
+                INSERT INTO task_history (
+                    occurrence_id, actual_start, actual_end, actual_minutes, notes
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (occ_id, start_time, end_time, duration_minutes, notes),
+            )
+
+            return occ_id
     finally:
         conn.close()
 

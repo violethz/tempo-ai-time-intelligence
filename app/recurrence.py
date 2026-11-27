@@ -661,10 +661,17 @@ def get_occurrences(
                 COALESCE(o.is_fixed, t.is_fixed, 0) AS is_fixed,
                 COALESCE(o.earliest_start_time, t.earliest_start_time) AS earliest_start_time,
                 COALESCE(o.latest_end_time, t.latest_end_time) AS latest_end_time,
-                t.goal_id
+                t.goal_id,
+                COALESCE(t.is_unplanned, 0) AS is_unplanned,
+                h.actual_minutes,
+                h.actual_start,
+                h.actual_end,
+                h.notes
             FROM task_occurrences AS o
             JOIN tasks AS t
                 ON o.task_id = t.id
+            LEFT JOIN task_history AS h
+                ON o.id = h.occurrence_id
             WHERE o.scheduled_date = ? 
               AND t.is_active = 1
             ORDER BY

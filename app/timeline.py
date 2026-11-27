@@ -415,7 +415,10 @@ def get_daily_schedule_view_items(
     Includes:
     - Wake up (at wake_up_time, e.g. 06:30)
     - Activities (with blue bar for flexible, orange bar for fixed)
-    - Breaks (between daytime activities when gap >= 5m)
+    - Distinguishes Transition Buffers vs Unallocated Time (Exercise 05)
+    - Explicit breaks (tasks categorized as break or titled Break)
+    - Displays planned vs actual duration when recorded (Exercise 04)
+    - Identifies retrospectively logged unplanned activities (Exercise 08)
     - Lunch (e.g. 12:00–13:00)
     - Dinner (e.g. 18:00–19:00)
     - Bedtime (at bedtime, e.g. 23:00)
@@ -497,7 +500,15 @@ def get_daily_schedule_view_items(
         if st_val:
             s_m = _time_to_minutes(st_val)
             dur = row.get("estimated_minutes") or 30
-            e_m = _time_to_minutes(et_val) if et_val else s_m + dur
+            if et_val:
+                e_m = _time_to_minutes(et_val)
+                # Compute slot duration handling cross-midnight
+                slot_dur = (e_m - s_m) if e_m >= s_m else (1440 - s_m + e_m)
+                if slot_dur > 0:
+                    dur = slot_dur
+            else:
+                e_m = s_m + dur
+
             scheduled_occs.append({
                 "occurrence": row,
                 "start_m": s_m,
@@ -509,22 +520,41 @@ def get_daily_schedule_view_items(
 
     scheduled_occs.sort(key=lambda x: x["start_m"])
 
-    # Insert activities and breaks between consecutive activities
+    # Insert activities, buffers, and unallocated time (Exercise 04 & 05)
     for i, act in enumerate(scheduled_occs):
         row = act["occurrence"]
         is_fixed = bool(row.get("is_fixed", False))
         title = row.get("title", "Task")
         dur = act["duration"]
         time_str = f"{act['start_time']}–{act['end_time']}"
+        category = str(row.get("category", "")).lower()
+        is_break_task = category in ("break", "rest") or title.lower().startswith("break")
+        actual_min = row.get("actual_minutes")
 
-        if is_fixed:
-            subtitle = f"{dur} min · Fixed appointment"
+        # Planned vs actual duration string (Exercise 04)
+        if actual_min is not None:
+            dur_display = f"Planned: {dur} min · Actual: {actual_min} min"
+        else:
+            dur_display = f"{dur} min"
+
+        if is_break_task:
+            subtitle = dur_display
+            bar_color = "#64748b"
+            item_type = "break"
+        elif is_fixed:
+            subtitle = f"{dur_display} · Fixed appointment"
             bar_color = "#f59e0b"  # Orange
             item_type = "fixed"
         else:
-            subtitle = f"{dur} min"
+            subtitle = dur_display
             bar_color = "#3b82f6"  # Blue
             item_type = "activity"
+
+        if row.get("is_unplanned"):
+            subtitle += " · [Unplanned]"
+
+        if row.get("status") == "skipped":
+            subtitle += " · Skipped"
 
         items.append({
             "type": item_type,
@@ -538,9 +568,12 @@ def get_daily_schedule_view_items(
             "is_fixed": is_fixed,
             "status": row.get("status", "pending"),
             "duration_minutes": dur,
+            "actual_minutes": actual_min,
+            "is_unplanned": bool(row.get("is_unplanned", False)),
+            "notes": row.get("notes"),
         })
 
-        # Check gap to next activity for break insertion
+        # Gap classification between consecutive activities (Exercise 05)
         if i < len(scheduled_occs) - 1:
             next_act = scheduled_occs[i + 1]
             gap_s = act["end_m"]
@@ -548,22 +581,293 @@ def get_daily_schedule_view_items(
             gap_dur = gap_e - gap_s
 
             if gap_dur >= 5:
+                # Check if gap already overlaps lunch or dinner
                 is_lunch_gap = (lunch_s_m != -1 and abs(gap_s - lunch_s_m) <= 5 and abs(gap_e - lunch_e_m) <= 5)
                 is_dinner_gap = (dinner_s_m != -1 and abs(gap_s - dinner_s_m) <= 5 and abs(gap_e - dinner_e_m) <= 5)
                 if not is_lunch_gap and not is_dinner_gap:
-                    items.append({
-                        "type": "break",
-                        "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
-                        "title": "Break",
-                        "subtitle": f"{gap_dur} min",
-                        "bar_color": "#64748b",
-                        "sort_m": gap_s + 0.05,
-                        "is_routine": True,
-                        "duration_minutes": gap_dur,
-                    })
+                    buffer_pref = prefs.preferred_transition_buffer or 0
+                    if buffer_pref > 0 and gap_dur <= buffer_pref:
+                        # Full gap is transition buffer
+                        items.append({
+                            "type": "buffer",
+                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
+                            "title": "Transition Buffer",
+                            "subtitle": f"{gap_dur} min",
+                            "bar_color": "#64748b",
+                            "sort_m": gap_s + 0.05,
+                            "is_routine": True,
+                            "duration_minutes": gap_dur,
+                        })
+                    elif buffer_pref > 0 and gap_dur > buffer_pref:
+                        # First buffer_pref is transition buffer, remainder is unallocated time
+                        items.append({
+                            "type": "buffer",
+                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_s + buffer_pref)}",
+                            "title": "Transition Buffer",
+                            "subtitle": f"{buffer_pref} min",
+                            "bar_color": "#64748b",
+                            "sort_m": gap_s + 0.05,
+                            "is_routine": True,
+                            "duration_minutes": buffer_pref,
+                        })
+                        items.append({
+                            "type": "unallocated",
+                            "time_str": f"{_minutes_to_time(gap_s + buffer_pref)}–{_minutes_to_time(gap_e)}",
+                            "title": "Unallocated Time",
+                            "subtitle": f"{gap_dur - buffer_pref} min",
+                            "bar_color": "#475569",
+                            "sort_m": gap_s + buffer_pref + 0.05,
+                            "is_routine": True,
+                            "duration_minutes": gap_dur - buffer_pref,
+                        })
+                    else:
+                        # No buffer configured: unallocated time
+                        items.append({
+                            "type": "unallocated",
+                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
+                            "title": "Unallocated Time",
+                            "subtitle": f"{gap_dur} min",
+                            "bar_color": "#475569",
+                            "sort_m": gap_s + 0.05,
+                            "is_routine": True,
+                            "duration_minutes": gap_dur,
+                        })
 
     items.sort(key=lambda x: x["sort_m"])
     return items
+
+
+def compute_day_time_accounting(
+    target_date: date,
+    occurrences: list[dict[str, Any] | Any],
+    prefs: PlanningPreferences | None = None,
+    db_path=None,
+) -> dict[str, Any]:
+    """Compute exact, mutually exclusive 24-hour (1,440-minute) day accounting metrics (Exercise 07).
+
+    Guarantees:
+    sleep + meals + fixed + flexible + breaks + buffers + unavailable_waking + unallocated == 1440.
+    Unscheduled workload is reported separately.
+    Actual metrics and remaining capacity are calculated without double counting.
+    """
+    if prefs is None:
+        prefs = get_preferences(db_path=db_path)
+
+    wake_m = _time_to_minutes(prefs.wake_up_time or "07:00")
+    bed_m = _time_to_minutes(prefs.bedtime or "23:00")
+    if bed_m <= wake_m:
+        bed_m = 1440
+
+    # 1. Sleep intervals: [0, wake_m) and [bed_m, 1440)
+    sleep_intervals: list[tuple[int, int]] = []
+    if wake_m > 0:
+        sleep_intervals.append((0, wake_m))
+    if bed_m < 1440:
+        sleep_intervals.append((bed_m, 1440))
+    sleep_minutes = sum(e - s for s, e in sleep_intervals)
+    waking_minutes = max(0, bed_m - wake_m)
+
+    # 2. Meal intervals within waking window
+    meal_intervals: list[tuple[int, int]] = []
+    if prefs.lunch_start_time and prefs.lunch_duration_minutes:
+        ls = _time_to_minutes(prefs.lunch_start_time)
+        le = min(1440, ls + prefs.lunch_duration_minutes)
+        if wake_m <= ls < bed_m:
+            meal_intervals.append((max(wake_m, ls), min(bed_m, le)))
+
+    if prefs.dinner_start_time and prefs.dinner_duration_minutes:
+        ds = _time_to_minutes(prefs.dinner_start_time)
+        de = min(1440, ds + prefs.dinner_duration_minutes)
+        if wake_m <= ds < bed_m:
+            meal_intervals.append((max(wake_m, ds), min(bed_m, de)))
+
+    merged_meals = _merge_intervals(meal_intervals)
+    meal_minutes = sum(e - s for s, e in merged_meals)
+
+    # 3. Scheduled task occurrences
+    fixed_intervals: list[tuple[int, int]] = []
+    flex_intervals: list[tuple[int, int]] = []
+    break_intervals: list[tuple[int, int]] = []
+
+    unscheduled_workload = 0
+    actual_recorded_minutes = 0
+    completed_count = 0
+    skipped_count = 0
+    pending_count = 0
+    missing_actual_count = 0
+    planned_vs_actual_diff = 0
+    actual_by_category: dict[str, int] = {}
+    actual_by_goal: dict[str, int] = {}
+
+    for occ in occurrences:
+        row = dict(occ) if not isinstance(occ, dict) else occ
+        st = row.get("start_time")
+        et = row.get("end_time")
+        status = row.get("status", "pending")
+        is_fixed = bool(row.get("is_fixed", False))
+        cat = str(row.get("category") or "general")
+        goal_title = str(row.get("goal_title") or row.get("goal_id") or "No goal")
+        est_min = row.get("estimated_minutes") or 30
+        actual_min = row.get("actual_minutes")
+        title = str(row.get("title", ""))
+        is_break = cat.lower() in ("break", "rest") or title.lower().startswith("break")
+
+        if status == "completed":
+            completed_count += 1
+            if actual_min is not None:
+                actual_recorded_minutes += actual_min
+                planned_vs_actual_diff += (actual_min - est_min)
+                actual_by_category[cat] = actual_by_category.get(cat, 0) + actual_min
+                if row.get("goal_id"):
+                    actual_by_goal[goal_title] = actual_by_goal.get(goal_title, 0) + actual_min
+            else:
+                missing_actual_count += 1
+        elif status == "skipped":
+            skipped_count += 1
+        else:
+            pending_count += 1
+
+        if st:
+            sm = _time_to_minutes(st)
+            em = _time_to_minutes(et) if et else sm + est_min
+            if em < sm:
+                em = 1440  # clamp to midnight boundary for target_date
+            clamped_s = max(wake_m, min(bed_m, sm))
+            clamped_e = max(wake_m, min(bed_m, em))
+            if clamped_e > clamped_s and status != "skipped":
+                if is_break:
+                    break_intervals.append((clamped_s, clamped_e))
+                elif is_fixed:
+                    fixed_intervals.append((clamped_s, clamped_e))
+                else:
+                    flex_intervals.append((clamped_s, clamped_e))
+        else:
+            if status != "skipped":
+                unscheduled_workload += est_min
+
+    merged_fixed = _merge_intervals(fixed_intervals)
+    fixed_minutes = sum(e - s for s, e in merged_fixed)
+
+    merged_flex = _merge_intervals(flex_intervals)
+    flexible_minutes = sum(e - s for s, e in merged_flex)
+
+    merged_breaks = _merge_intervals(break_intervals)
+    break_minutes = sum(e - s for s, e in merged_breaks)
+
+    # 4. Transition buffers between daytime tasks
+    all_day_tasks = []
+    for occ in occurrences:
+        row = dict(occ) if not isinstance(occ, dict) else occ
+        st = row.get("start_time")
+        if st and row.get("status") != "skipped":
+            sm = _time_to_minutes(st)
+            et = row.get("end_time")
+            em = _time_to_minutes(et) if et else sm + (row.get("estimated_minutes") or 30)
+            if em < sm:
+                em = 1440
+            if wake_m <= sm < bed_m:
+                all_day_tasks.append((sm, min(bed_m, em)))
+
+    all_day_tasks.sort(key=lambda x: x[0])
+    buffer_pref = prefs.preferred_transition_buffer or 0
+    buffer_intervals: list[tuple[int, int]] = []
+    if buffer_pref > 0 and len(all_day_tasks) > 1:
+        for i in range(len(all_day_tasks) - 1):
+            curr_end = all_day_tasks[i][1]
+            next_start = all_day_tasks[i + 1][0]
+            gap = next_start - curr_end
+            if gap >= 5:
+                buf_len = min(gap, buffer_pref)
+                buffer_intervals.append((curr_end, curr_end + buf_len))
+
+    merged_buffers = _merge_intervals(buffer_intervals)
+    buffer_minutes = sum(e - s for s, e in merged_buffers)
+
+    # 5. Unavailable waking windows from availability preferences
+    avail_windows = get_availability_windows(db_path=db_path)
+    day_avail = [w for w in avail_windows if w.weekday == target_date.weekday() and not w.is_available]
+    unavail_intervals: list[tuple[int, int]] = []
+    for w in day_avail:
+        ws = _time_to_minutes(w.start_time)
+        we = _time_to_minutes(w.end_time)
+        c_s = max(wake_m, min(bed_m, ws))
+        c_e = max(wake_m, min(bed_m, we))
+        if c_e > c_s:
+            unavail_intervals.append((c_s, c_e))
+
+    merged_unavail = _merge_intervals(unavail_intervals)
+    unavailable_waking_minutes = sum(e - s for s, e in merged_unavail)
+
+    # 6. Unallocated time: complete 1,440-minute day balance
+    occupied_so_far = (
+        sleep_minutes
+        + meal_minutes
+        + fixed_minutes
+        + flexible_minutes
+        + break_minutes
+        + buffer_minutes
+        + unavailable_waking_minutes
+    )
+    unallocated_minutes = max(0, 1440 - occupied_so_far)
+
+    # 7. Remaining capacity calculations (Exercise 07)
+    today = date.today()
+    if target_date > today:
+        remaining_available_capacity = unallocated_minutes
+    elif target_date == today:
+        now_dt = datetime.now()
+        now_m = now_dt.hour * 60 + now_dt.minute
+        if now_m >= bed_m:
+            remaining_available_capacity = 0
+        else:
+            effective_start = max(wake_m, now_m)
+            remaining_waking_total = max(0, bed_m - effective_start)
+            # Subtract remaining scheduled items from now until bed_m
+            occupied_remaining = 0
+            for s, e in merged_meals + merged_fixed + merged_flex + merged_breaks + merged_buffers:
+                if e > effective_start and s < bed_m:
+                    occupied_remaining += (min(bed_m, e) - max(effective_start, s))
+            remaining_available_capacity = max(0, remaining_waking_total - occupied_remaining)
+    else:
+        # Historical date: reporting only, 0 forward capacity
+        remaining_available_capacity = 0
+
+    max_prod = prefs.max_productive_minutes_per_day or 480
+    scheduled_productive = fixed_minutes + flexible_minutes
+    remaining_productive_allowance = max(0, max_prod - scheduled_productive)
+
+    return {
+        "target_date": target_date.isoformat(),
+        # 1440-minute planned accounting
+        "total_day_minutes": 1440,
+        "sleep_minutes": sleep_minutes,
+        "waking_minutes": waking_minutes,
+        "meal_minutes": meal_minutes,
+        "scheduled_fixed_minutes": fixed_minutes,
+        "scheduled_flexible_minutes": flexible_minutes,
+        "planned_break_minutes": break_minutes,
+        "transition_buffer_minutes": buffer_minutes,
+        "unavailable_waking_minutes": unavailable_waking_minutes,
+        "unallocated_minutes": unallocated_minutes,
+        "accounting_sum": occupied_so_far + unallocated_minutes,
+        # Unscheduled workload (separate from 1440 calendar minutes)
+        "estimated_unscheduled_workload_minutes": unscheduled_workload,
+        # Actual time metrics
+        "total_recorded_actual_minutes": actual_recorded_minutes,
+        "completed_count": completed_count,
+        "skipped_count": skipped_count,
+        "pending_count": pending_count,
+        "missing_actual_count": missing_actual_count,
+        "planned_vs_actual_diff": planned_vs_actual_diff,
+        "actual_by_category": actual_by_category,
+        "actual_by_goal": actual_by_goal,
+        # Remaining capacity metrics
+        "remaining_unallocated_calendar_time": unallocated_minutes,
+        "remaining_available_scheduling_capacity": remaining_available_capacity,
+        "remaining_productive_time_allowance": remaining_productive_allowance,
+        "scheduled_productive_minutes": scheduled_productive,
+        "daily_productive_limit": max_prod,
+    }
 
 
 

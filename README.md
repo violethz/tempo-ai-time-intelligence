@@ -114,6 +114,17 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - **Section 3**: Chronological daily timeline visualization with visual badges for fixed, completed, focus, and AI-recommended items.
   - **Section 4**: Review, manual adjustment conflict validation (`validate_manual_proposals`), atomic SQLite persistence (`apply_ai_plan`), and full discard/reset.
 
+### 10. UI/UX Refinement & Time Calculation Audit (Part 10C)
+- **Notion-Style Minimalist Design**: Clean, compact, information-dense layout matching `daily-schedule.png` with color-coded left borders (slate for routines/buffers, blue for activities, orange for fixed commitments).
+- **Compact Icon Action Controls**: Replaced bulky buttons with compact icon controls featuring accessible hover tooltips (Complete, Reopen, Edit, Reschedule, Delete, Archive).
+- **Planned vs. Actual Duration Separation**: Preserves original planned durations when recording actual completed duration, distinguishing missing records (`None`) from zero-minute records (`0`).
+- **Gap Classification & Distinction**: Strictly distinguishes explicit **Breaks**, configured **Transition Buffers**, and daytime **Unallocated Time**, eliminating misleading 1-hour breaks.
+- **24-Hour (1,440-Minute) Day Accounting**: Complete non-overlapping daily partition (Sleep + Meals + Fixed + Flexible + Breaks + Buffers + Unavailable + Unallocated = 1,440m) with separate unscheduled workload tracking.
+- **Retrospective Activity Recording**: `record_unplanned_activity()` allows users to log unplanned calls or impromptu tasks directly into historical completion records with `[Unplanned]` badging.
+- **Occurrence-Level Deletion**: Enables deleting an individual occurrence of a recurring series without deleting the parent recurring task.
+- **Unscheduled Tasks Management**: Dedicated section with total workload estimate, priority markers, and one-click transition into Smart Planner optimization.
+- **Cross-Midnight Duration Safety**: Accurately computes duration and calendar constraints across day boundaries without negative values.
+
 ---
 
 ## Installation & Setup
@@ -172,4 +183,4 @@ Run the full automated test suite:
 ```bash
 python -m pytest tests/ -v
 ```
-All 311 tests run in isolated temporary SQLite databases with mocked LLM calls (zero API credit consumption).
+All 328 tests run in isolated temporary SQLite databases with mocked LLM calls (zero API credit consumption).

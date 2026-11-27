@@ -29,6 +29,7 @@ class TaskCreate:
     earliest_start_time: str | None = None
     latest_end_time: str | None = None
     goal_id: int | None = None
+    is_unplanned: bool = False
 
 
 @dataclass
@@ -54,6 +55,7 @@ class Task:
     earliest_start_time: str | None = None
     latest_end_time: str | None = None
     goal_id: int | None = None
+    is_unplanned: bool = False
 
 
 def task_from_row(row: sqlite3.Row) -> Task:
@@ -79,6 +81,7 @@ def task_from_row(row: sqlite3.Row) -> Task:
         earliest_start_time=row["earliest_start_time"] if "earliest_start_time" in row_keys else None,
         latest_end_time=row["latest_end_time"] if "latest_end_time" in row_keys else None,
         goal_id=row["goal_id"] if "goal_id" in row_keys else None,
+        is_unplanned=bool(row["is_unplanned"]) if "is_unplanned" in row_keys and row["is_unplanned"] is not None else False,
     )
 
 

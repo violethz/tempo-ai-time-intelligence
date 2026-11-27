@@ -22,7 +22,13 @@ from app.goals import (
     list_goals,
     update_goal,
 )
-from app.history import complete_occurrence, reopen_occurrence, skip_occurrence
+from app.history import (
+    complete_occurrence,
+    record_unplanned_activity,
+    reopen_occurrence,
+    skip_occurrence,
+    update_occurrence_history,
+)
 from app.models import (
     VALID_ROLES,
     AvailabilityWindow,
@@ -54,8 +60,16 @@ from app.scheduling import (
     detect_conflicts,
     reschedule_occurrence,
 )
-from app.tasks import archive_task, create_task, delete_task, get_task, update_task
+from app.tasks import (
+    archive_task,
+    create_task,
+    delete_occurrence,
+    delete_task,
+    get_task,
+    update_task,
+)
 from app.timeline import (
+    compute_day_time_accounting,
     compute_integrated_daily_timeline,
     format_duration_display,
     get_daily_schedule_view_items,
@@ -80,10 +94,17 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
+nav_options = ["Daily Schedule", "Planning Preferences", "Smart Planner", "AI Planner"]
+default_nav_idx = 0
+if "nav_selection_override" in st.session_state:
+    override_val = st.session_state.pop("nav_selection_override")
+    if override_val in nav_options:
+        default_nav_idx = nav_options.index(override_val)
+
 nav_selection = st.sidebar.radio(
     "Navigation",
-    ["Daily Schedule", "Planning Preferences", "Smart Planner", "AI Planner"],
-    index=0,
+    nav_options,
+    index=default_nav_idx,
 )
 
 # ---------------------------------------------------------------------------
@@ -484,6 +505,157 @@ if nav_selection == "Daily Schedule":
             st.rerun()
 
 
+    @st.dialog("Complete activity with details")
+    def complete_occurrence_dialog(occurrence_id, task_title, planned_minutes):
+        st.caption(f"Activity: **{task_title}**")
+        st.info("Record actual time spent and optional completion notes.")
+
+        act_mins = st.number_input(
+            "Actual duration (minutes)",
+            min_value=0,
+            max_value=1440,
+            value=int(planned_minutes or 30),
+            step=5,
+            key=f"act_dur_{occurrence_id}",
+        )
+        c_ts, c_te = st.columns(2)
+        act_s = c_ts.text_input("Actual start time (HH:MM, optional)", key=f"act_s_{occurrence_id}")
+        act_e = c_te.text_input("Actual end time (HH:MM, optional)", key=f"act_e_{occurrence_id}")
+        notes = st.text_area("Notes (optional)", key=f"act_notes_{occurrence_id}")
+
+        b_save, b_cancel = st.columns(2)
+        if b_save.button("Complete activity", type="primary", use_container_width=True):
+            try:
+                complete_occurrence(
+                    occurrence_id,
+                    actual_minutes=int(act_mins),
+                    notes=notes.strip() if notes else None,
+                    actual_start=act_s.strip() if act_s else None,
+                    actual_end=act_e.strip() if act_e else None,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["task_completed_msg"] = f"Activity '{task_title}' marked complete ({act_mins} min recorded)."
+                st.rerun()
+
+        if b_cancel.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
+    @st.dialog("Edit completion history")
+    def edit_history_dialog(occurrence_id, task_title, current_actual, current_notes):
+        st.caption(f"Activity: **{task_title}**")
+        st.info("Update actual duration or notes without altering completion status.")
+
+        act_mins = st.number_input(
+            "Actual duration (minutes)",
+            min_value=0,
+            max_value=1440,
+            value=int(current_actual or 30),
+            step=5,
+            key=f"edit_hist_dur_{occurrence_id}",
+        )
+        notes = st.text_area("Notes", value=current_notes or "", key=f"edit_hist_notes_{occurrence_id}")
+
+        b_save, b_cancel = st.columns(2)
+        if b_save.button("Save changes", type="primary", use_container_width=True):
+            try:
+                update_occurrence_history(
+                    occurrence_id,
+                    actual_minutes=int(act_mins),
+                    notes=notes.strip() if notes else None,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["history_updated_msg"] = "Completion history updated."
+                st.rerun()
+
+        if b_cancel.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
+    @st.dialog("Log unplanned activity")
+    def log_unplanned_activity_dialog(target_date):
+        st.caption(f"Date: **{target_date}**")
+        st.info("Record an activity that occurred outside of your planned schedule.")
+
+        title = st.text_input("Activity title", placeholder="e.g. Unexpected call, Extra drum practice", key="unplan_title")
+        category = st.text_input("Category", value="general", key="unplan_cat")
+        dur = st.number_input("Duration (minutes)", min_value=1, max_value=1440, value=30, step=5, key="unplan_dur")
+        c_ts, c_te = st.columns(2)
+        st_t = c_ts.text_input("Start time (HH:MM, optional)", key="unplan_st")
+        et_t = c_te.text_input("End time (HH:MM, optional)", key="unplan_et")
+
+        active_goals = list_goals(active_only=True)
+        goal_opts = [None] + [g.id for g in active_goals]
+        goal_labels = {None: "None (no goal)"}
+        for g in active_goals:
+            goal_labels[g.id] = f"{g.title} ({g.category or 'General'})"
+        sel_goal = st.selectbox("Associated goal (optional)", goal_opts, format_func=lambda gid: goal_labels.get(gid, str(gid)), key="unplan_goal")
+        notes = st.text_area("Notes (optional)", key="unplan_notes")
+
+        b_save, b_cancel = st.columns(2)
+        if b_save.button("Log activity", type="primary", use_container_width=True):
+            try:
+                record_unplanned_activity(
+                    title=title,
+                    target_date=target_date.isoformat(),
+                    duration_minutes=int(dur),
+                    category=category,
+                    start_time=st_t.strip() if st_t else None,
+                    end_time=et_t.strip() if et_t else None,
+                    notes=notes.strip() if notes else None,
+                    goal_id=sel_goal,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["unplanned_logged_msg"] = f"Logged unplanned activity: '{title}' ({dur} min)."
+                st.rerun()
+
+        if b_cancel.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
+    @st.dialog("Delete activity?")
+    def confirm_delete_occurrence_or_task(occurrence_id, task_id, task_title, is_recurring):
+        if is_recurring:
+            st.warning(f"**'{task_title}'** is a recurring activity.")
+            st.write("Do you want to delete only this single occurrence, or permanently delete the entire recurring series?")
+            b1, b2 = st.columns(2)
+            if b1.button("This occurrence only", type="primary", use_container_width=True):
+                try:
+                    delete_occurrence(occurrence_id)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["task_deleted"] = True
+                    st.rerun()
+            if b2.button("Entire recurring series", use_container_width=True):
+                try:
+                    delete_task(task_id)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["task_deleted"] = True
+                    st.rerun()
+        else:
+            st.error(f"Are you sure you want to permanently delete **'{task_title}'**?")
+            b1, b2 = st.columns(2)
+            if b1.button("Permanently delete", type="primary", use_container_width=True):
+                try:
+                    delete_task(task_id)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["task_deleted"] = True
+                    st.rerun()
+            if b2.button("Cancel", use_container_width=True):
+                st.rerun()
+
+
     @st.dialog("Delete task?")
     def confirm_delete_task(task_id, task_title):
         st.error(f"⚠️ Are you sure you want to permanently delete '{task_title}'?")
@@ -529,6 +701,12 @@ if nav_selection == "Daily Schedule":
         st.success("Task archived successfully.")
     if st.session_state.pop("occurrence_rescheduled", False):
         st.success("Occurrence rescheduled successfully.")
+    if "task_completed_msg" in st.session_state:
+        st.success(st.session_state.pop("task_completed_msg"))
+    if "history_updated_msg" in st.session_state:
+        st.success(st.session_state.pop("history_updated_msg"))
+    if "unplanned_logged_msg" in st.session_state:
+        st.success(st.session_state.pop("unplanned_logged_msg"))
 
     # -----------------------------------------------------------------------
     # Timeline Card Rendering
@@ -645,17 +823,22 @@ if nav_selection == "Daily Schedule":
     view_items = get_daily_schedule_view_items(selected_date, occurrences, prefs=prefs)
     unscheduled = [o for o in occurrences if not o["start_time"]]
 
-    st.markdown("### 📅 Daily Schedule")
-    st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Activity &nbsp;&nbsp; 🟠 Fixed activity")
+    col_hdr_l, col_hdr_r = st.columns([4, 2])
+    with col_hdr_l:
+        st.markdown("### 📅 Daily Schedule")
+        st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Activity &nbsp;&nbsp; 🟠 Fixed activity")
+    with col_hdr_r:
+        if st.button("+ Log unplanned activity", icon=":material/add:", help="Retrospectively log an activity not on the schedule (Exercise 08)"):
+            log_unplanned_activity_dialog(selected_date)
 
     # Inject CSS for left-border cards
     st.html("""
     <style>
-    .ds-row { display: flex; align-items: flex-start; padding: 6px 0; }
-    .ds-time { min-width: 90px; color: #9ca3af; font-size: 0.85rem; padding-top: 4px; }
+    .ds-row { display: flex; align-items: flex-start; padding: 5px 0; }
+    .ds-time { min-width: 95px; color: #9ca3af; font-size: 0.85rem; padding-top: 4px; font-variant-numeric: tabular-nums; }
     .ds-card { border-left: 3px solid var(--bar-color, #64748b); padding-left: 12px; flex: 1; }
-    .ds-card .ds-title { font-weight: 600; font-size: 0.95rem; margin: 0; }
-    .ds-card .ds-subtitle { color: #9ca3af; font-size: 0.8rem; margin: 2px 0 0 0; }
+    .ds-card .ds-title { font-weight: 600; font-size: 0.95rem; margin: 0; line-height: 1.3; }
+    .ds-card .ds-subtitle { color: #9ca3af; font-size: 0.8rem; margin: 2px 0 0 0; line-height: 1.2; }
     </style>
     """)
 
@@ -670,8 +853,8 @@ if nav_selection == "Daily Schedule":
             title = item.get("title", "")
             subtitle = item.get("subtitle", "")
 
-            if is_routine:
-                # Routine items: time + card, no action buttons
+            if is_routine or item_type in ("buffer", "unallocated"):
+                # Routine, buffer, and unallocated items: time + card, no action buttons
                 st.html(f"""
                 <div class="ds-row">
                     <div class="ds-time">{time_str}</div>
@@ -682,17 +865,18 @@ if nav_selection == "Daily Schedule":
                 </div>
                 """)
             else:
-                # Activity / Fixed activity: time + card + action icons
+                # Activity / Fixed activity / Break: time + card + compact action icons
                 occ = item.get("occurrence", {})
                 occ_id = occ.get("id")
                 task_id = occ.get("task_id")
                 status = item.get("status", "pending")
                 is_fixed = item.get("is_fixed", False)
+                dur = item.get("duration_minutes") or 30
 
                 col_time, col_card, col_actions = st.columns([1.2, 5, 1.5])
 
                 with col_time:
-                    st.markdown(f"<span style='color:#9ca3af;font-size:0.85rem'>{time_str}</span>",
+                    st.markdown(f"<span style='color:#9ca3af;font-size:0.85rem;font-variant-numeric:tabular-nums;'>{time_str}</span>",
                                 unsafe_allow_html=True)
 
                 with col_card:
@@ -710,76 +894,162 @@ if nav_selection == "Daily Schedule":
                             if status == "completed":
                                 if st.button("", key=f"ds_done_{occ_id}",
                                              icon=":material/check_circle:",
-                                             type="primary"):
+                                             type="primary",
+                                             help="Completed (click to reopen)"):
                                     run_status_action(reopen_occurrence, occ_id)
                             elif status == "skipped":
                                 if st.button("", key=f"ds_skip_{occ_id}",
                                              icon=":material/skip_next:",
-                                             type="primary"):
+                                             type="primary",
+                                             help="Skipped (click to reopen)"):
                                     run_status_action(reopen_occurrence, occ_id)
                             else:
                                 if st.button("", key=f"ds_complete_{occ_id}",
-                                             icon=":material/radio_button_unchecked:"):
+                                             icon=":material/radio_button_unchecked:",
+                                             help="Quick complete with planned duration"):
                                     run_status_action(complete_occurrence, occ_id)
 
                         with act_cols[1]:
-                            with st.popover("⋮", use_container_width=True):
+                            with st.popover("⋮", use_container_width=True, help="More actions"):
                                 if status == "pending":
-                                    if st.button("Complete", key=f"pop_comp_{occ_id}",
-                                                 icon=":material/check:"):
+                                    if st.button("Complete with details...", key=f"pop_comp_det_{occ_id}",
+                                                 icon=":material/task_alt:",
+                                                 help="Record actual duration, times, and notes"):
+                                        complete_occurrence_dialog(occ_id, occ.get("title", title), dur)
+                                    if st.button("Quick complete", key=f"pop_comp_{occ_id}",
+                                                 icon=":material/check:",
+                                                 help="Complete with planned duration"):
                                         run_status_action(complete_occurrence, occ_id)
-                                    if st.button("Skip", key=f"pop_skip_{occ_id}",
-                                                 icon=":material/skip_next:"):
+                                    if st.button("Skip activity", key=f"pop_skip_{occ_id}",
+                                                 icon=":material/skip_next:",
+                                                 help="Mark activity as skipped"):
                                         run_status_action(skip_occurrence, occ_id)
                                 elif status == "completed":
-                                    if st.button("Reopen", key=f"pop_reopen_{occ_id}",
-                                                 icon=":material/undo:"):
+                                    if st.button("Edit completion history", key=f"pop_edithist_{occ_id}",
+                                                 icon=":material/history_edu:",
+                                                 help="Update actual duration or notes"):
+                                        edit_history_dialog(occ_id, occ.get("title", title), occ.get("actual_minutes"), occ.get("notes"))
+                                    if st.button("Reopen activity", key=f"pop_reopen_{occ_id}",
+                                                 icon=":material/undo:",
+                                                 help="Reopen to pending status"):
                                         run_status_action(reopen_occurrence, occ_id)
                                 elif status == "skipped":
-                                    if st.button("Reopen", key=f"pop_reopen2_{occ_id}",
-                                                 icon=":material/undo:"):
+                                    if st.button("Reopen activity", key=f"pop_reopen2_{occ_id}",
+                                                 icon=":material/undo:",
+                                                 help="Reopen to pending status"):
                                         run_status_action(reopen_occurrence, occ_id)
 
-                                if st.button("Edit", key=f"pop_edit_{occ_id}",
-                                             icon=":material/edit:"):
+                                if st.button("Edit activity", key=f"pop_edit_{occ_id}",
+                                             icon=":material/edit:",
+                                             help="Edit task properties"):
                                     edit_task_dialog(task_id)
 
                                 if status == "pending":
                                     if st.button("Reschedule", key=f"pop_resched_{occ_id}",
-                                                 icon=":material/schedule:"):
+                                                 icon=":material/schedule:",
+                                                 help="Change date, time, or duration"):
                                         reschedule_occurrence_dialog(
                                             occurrence_id=occ_id,
                                             task_title=occ.get("title", title),
                                             current_date=occ.get("scheduled_date"),
                                             current_start=occ.get("start_time"),
-                                            current_duration=occ.get("estimated_minutes") or 30,
+                                            current_duration=dur,
                                             current_is_fixed=is_fixed,
                                         )
 
-                                if st.button("Delete", key=f"pop_del_{occ_id}",
-                                             icon=":material/delete:"):
-                                    confirm_delete_task(task_id, occ.get("title", title))
+                                is_recurring = occ.get("task_type") == "recurring"
+                                if st.button("Delete...", key=f"pop_del_{occ_id}",
+                                             icon=":material/delete:",
+                                             help="Delete single occurrence or entire task"):
+                                    confirm_delete_occurrence_or_task(occ_id, task_id, occ.get("title", title), is_recurring)
 
-                                if st.button("Archive", key=f"pop_arch_{occ_id}",
-                                             icon=":material/inventory_2:"):
+                                if st.button("Archive task", key=f"pop_arch_{occ_id}",
+                                             icon=":material/inventory_2:",
+                                             help="Archive task from active schedule"):
                                     confirm_archive_task(task_id, occ.get("title", title))
 
                                 if is_fixed:
                                     st.caption("🔒 Fixed appointment")
 
-        # Unscheduled tasks section
+        # -------------------------------------------------------------------
+        # Unscheduled Tasks Section (Exercise 06)
+        # -------------------------------------------------------------------
         if unscheduled:
             st.divider()
-            st.caption(f"📋 **Unscheduled Tasks** — {len(unscheduled)} task{'s' if len(unscheduled) != 1 else ''}")
-            for occurrence in unscheduled:
-                render_occurrence_card(occurrence)
+            total_unsched_min = sum(o.get("estimated_minutes") or 30 for o in unscheduled)
+            u_col1, u_col2 = st.columns([4, 2])
+            with u_col1:
+                st.markdown(f"#### 📋 Unscheduled Tasks ({len(unscheduled)})")
+                st.caption(
+                    f"Estimated workload: **{format_duration_display(total_unsched_min)}** · "
+                    "Not consuming scheduled calendar slots until a time slot is assigned."
+                )
+            with u_col2:
+                if st.button("Optimize in Smart Planner", icon=":material/psychology:", help="Include eligible unscheduled tasks in CP-SAT optimization"):
+                    st.session_state["nav_selection_override"] = "Smart Planner"
+                    st.rerun()
 
+            PRIO_ICONS = {"high": "🔴", "medium": "🟡", "low": "🟢"}
+            for occ in unscheduled:
+                u_id = occ["id"]
+                u_tid = occ["task_id"]
+                u_dur = occ.get("estimated_minutes") or 30
+                u_title = occ.get("title", "Task")
+                u_prio = str(occ.get("priority", "medium")).lower()
+                u_cat = occ.get("category") or "General"
+                u_fixed = bool(occ.get("is_fixed", False))
+                u_status = occ.get("status", "pending")
+                u_bar = "#f59e0b" if u_fixed else "#3b82f6"
+
+                meta_parts = [f"{u_dur} min", u_cat, f"{PRIO_ICONS.get(u_prio, '')} {u_prio.capitalize()}"]
+                if u_fixed:
+                    meta_parts.append("🔒 Fixed")
+                if occ.get("goal_id"):
+                    meta_parts.append("🎯 Goal linked")
+                if occ.get("task_type") == "recurring":
+                    meta_parts.append("Recurring")
+                u_subtitle = " · ".join(meta_parts)
+
+                uc_time, uc_card, uc_actions = st.columns([1.2, 5, 1.5])
+                with uc_time:
+                    st.markdown("<span style='color:#9ca3af;font-size:0.85rem;'>Unscheduled</span>", unsafe_allow_html=True)
+                with uc_card:
+                    st.html(f"""
+                    <div class="ds-card" style="--bar-color: {u_bar};">
+                        <p class="ds-title">{u_title}</p>
+                        <p class="ds-subtitle">{u_subtitle}</p>
+                    </div>
+                    """)
+                with uc_actions:
+                    ua_c1, ua_c2 = st.columns([1, 1])
+                    with ua_c1:
+                        if st.button("", key=f"unsched_sch_{u_id}", icon=":material/schedule:", help="Assign scheduled start time"):
+                            reschedule_occurrence_dialog(
+                                occurrence_id=u_id,
+                                task_title=u_title,
+                                current_date=occ.get("scheduled_date"),
+                                current_start=None,
+                                current_duration=u_dur,
+                                current_is_fixed=u_fixed,
+                            )
+                    with ua_c2:
+                        with st.popover("⋮", use_container_width=True, help="More options for unscheduled task"):
+                            if st.button("Edit activity", key=f"u_edit_{u_id}", icon=":material/edit:", help="Edit task properties"):
+                                edit_task_dialog(u_tid)
+                            is_rec = occ.get("task_type") == "recurring"
+                            if st.button("Delete...", key=f"u_del_{u_id}", icon=":material/delete:", help="Delete occurrence or task"):
+                                confirm_delete_occurrence_or_task(u_id, u_tid, u_title, is_rec)
+                            if st.button("Archive task", key=f"u_arch_{u_id}", icon=":material/inventory_2:", help="Archive task"):
+                                confirm_archive_task(u_tid, u_title)
+
+        # -------------------------------------------------------------------
         # Bottom metrics footer matching daily-schedule.png
+        # -------------------------------------------------------------------
         st.divider()
         scheduled_productive_min = sum(
             item.get("duration_minutes", 0)
             for item in view_items
-            if not item.get("is_routine", False)
+            if not item.get("is_routine", False) and item.get("type") in ("activity", "fixed")
         )
         fc1, fc2 = st.columns(2)
         with fc1:
@@ -796,6 +1066,43 @@ if nav_selection == "Daily Schedule":
         with fc4:
             st.caption("Daily productive limit")
             st.markdown(f"**{format_duration_display(prefs.max_productive_minutes_per_day or 480)}**")
+
+        # -------------------------------------------------------------------
+        # Comprehensive 24-Hour Time Accounting Breakdown (Exercise 07)
+        # -------------------------------------------------------------------
+        accounting = compute_day_time_accounting(selected_date, occurrences, prefs=prefs)
+        with st.expander("⏱️ 24-Hour Time Accounting & Capacity Breakdown", expanded=False):
+            st.caption("Exact, non-overlapping partition of the 1,440-minute day + actual time tracking.")
+
+            ac1, ac2, ac3, ac4 = st.columns(4)
+            ac1.metric("Waking Window", f"{prefs.wake_up_time or '07:00'} – {prefs.bedtime or '23:00'}", f"{accounting['waking_minutes']} min")
+            ac2.metric("Sleep / Rest", f"{accounting['sleep_minutes']} min", f"{accounting['sleep_minutes']/60:.1f}h")
+            ac3.metric("Meal Blocks", f"{accounting['meal_minutes']} min", f"{accounting['meal_minutes']/60:.1f}h")
+            ac4.metric("Transition Buffers", f"{accounting['transition_buffer_minutes']} min")
+
+            ac5, ac6, ac7, ac8 = st.columns(4)
+            ac5.metric("Scheduled Fixed", f"{accounting['scheduled_fixed_minutes']} min")
+            ac6.metric("Scheduled Flexible", f"{accounting['scheduled_flexible_minutes']} min")
+            ac7.metric("Planned Breaks", f"{accounting['planned_break_minutes']} min")
+            ac8.metric("Unallocated Time", f"{accounting['unallocated_minutes']} min", f"{accounting['unallocated_minutes']/60:.1f}h")
+
+            st.markdown(f"""
+            <div style="font-size: 0.82rem; color: #9ca3af; margin: 4px 0 12px 0;">
+                ✓ 24-Hour Balance Check: Sleep ({accounting['sleep_minutes']}m) + Meals ({accounting['meal_minutes']}m) + Fixed ({accounting['scheduled_fixed_minutes']}m) + Flexible ({accounting['scheduled_flexible_minutes']}m) + Breaks ({accounting['planned_break_minutes']}m) + Buffers ({accounting['transition_buffer_minutes']}m) + Unavailable ({accounting['unavailable_waking_minutes']}m) + Unallocated ({accounting['unallocated_minutes']}m) = <b>{accounting['accounting_sum']} / 1,440 min (100%)</b>
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.markdown("##### 📊 Actual Time & Remaining Capacity (Exercise 07)")
+            rc1, rc2, rc3, rc4 = st.columns(4)
+            rc1.metric("Recorded Actual Time", f"{accounting['total_recorded_actual_minutes']} min", f"{accounting['completed_count']} completed")
+            rc2.metric("Remaining Capacity", f"{accounting['remaining_available_scheduling_capacity']} min", "Forward available" if selected_date >= date.today() else "Historical (0m)")
+            rc3.metric("Productive Allowance", f"{accounting['remaining_productive_time_allowance']} min", f"of {accounting['daily_productive_limit']}m limit")
+            rc4.metric("Unscheduled Workload", f"{accounting['estimated_unscheduled_workload_minutes']} min", "Estimated (calendar-independent)")
+
+            if accounting["actual_by_category"]:
+                st.caption("Actual time by category: " + ", ".join(f"**{cat}**: {m}m" for cat, m in accounting["actual_by_category"].items()))
+            if accounting["missing_actual_count"] > 0:
+                st.caption(f"ℹ️ {accounting['missing_actual_count']} completed activity{' has' if accounting['missing_actual_count'] == 1 else 'ies have'} no actual duration recorded.")
 
     # -----------------------------------------------------------------------
     # Add a new task Form
