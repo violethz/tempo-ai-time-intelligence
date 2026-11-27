@@ -69,7 +69,7 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 nav_selection = st.sidebar.radio(
     "Navigation",
-    ["Daily Schedule", "Planning Preferences", "Smart Planner"],
+    ["Daily Schedule", "Planning Preferences", "Smart Planner", "AI Planner"],
     index=0,
 )
 
@@ -1115,7 +1115,7 @@ elif nav_selection == "Planning Preferences":
 # PAGE 3: SMART PLANNER (Part 09: Mathematical Optimization Engine)
 # ===========================================================================
 elif nav_selection == "Smart Planner":
-    st.header("🧠 Smart Planner (Mathematical Optimization Engine)")
+    st.header("🧠 Smart Planner (Math Optimization Engine)")
     st.caption("Automatically compute an optimal, constraint-safe daily schedule using Google OR-Tools CP-SAT.")
 
     if "smart_planner_applied_msg" in st.session_state:
@@ -1408,3 +1408,11 @@ elif nav_selection == "Smart Planner":
                 st.session_state.pop("smart_planner_excluded", None)
                 st.session_state.pop("smart_planner_time_adjustments", None)
                 st.rerun()
+
+# ===========================================================================
+# PAGE 4: AI PLANNER (Part 10)
+# ===========================================================================
+elif nav_selection == "AI Planner":
+    from app.ai_ui import render_ai_planner_page
+    render_ai_planner_page()
+

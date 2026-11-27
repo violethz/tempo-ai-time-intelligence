@@ -801,7 +801,7 @@ def validate_manual_proposals(
             ce = _time_to_minutes(c["end_time"])
             completed_intervals.append((cs, ce, c.get("title", "Completed activity")))
 
-    routine = planning_context.routine_preferences
+    routine = planning_context.daily_routine or {}
     waking_s = _time_to_minutes(routine.get("wake_up_time", "08:00"))
     sleep_s = _time_to_minutes(routine.get("bedtime", "22:00"))
 

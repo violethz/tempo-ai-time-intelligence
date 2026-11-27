@@ -84,6 +84,36 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - Stale proposal detection against fresh SQLite state.
   - Atomic persistence (`apply_proposals()`).
 
+### 9. AI-Powered Personalized Planner (Part 10)
+- **Official Anthropic Python SDK Integration**: Configurable LLM provider (`anthropic`) with support for `claude-3-5-sonnet-20241022` or configurable models, bounded timeouts (30s), typed error handling (401, 429, timeouts, downtime), and zero-credit offline heuristic fallback.
+- **Pydantic Structured Recommendation Models**: Strictly validated inputs/outputs using Pydantic v2:
+  - `PlanningIntent`: Parsed natural-language objective, focus areas, energy rhythms, and constraints.
+  - `RecommendedActivity`: Actionable activities with durations, categories, priorities, reasoning, and optional goal/role linkages.
+  - `AIPlanningRequest` & `AIPlanningResponse`: Context encapsulation and token metadata.
+  - `PlanningConfigOverrides`: Toggles for transition buffers, focus blocks, continuous focus limits, and flexible activity relocation.
+- **Natural-Language Intent Interpretation**: Converts colloquial daily prompts ("Heavy job search morning, light afternoon") into structured intent, reconciling requests against existing commitments.
+- **Role-Grounded Recommendations**: Tailors recommendations across multiple simultaneous user roles (e.g., Job Seeker, Student, Entrepreneur, Parent), prioritizing active goals with unmet weekly targets while strictly respecting daily productive and available limits.
+- **Prompt Engineering & Injection Defense**:
+  - Sanitizes user requests and isolates them inside `<user_request>` delimited sections.
+  - System prompts enforce strict JSON formatting and reject prompt injection instructions.
+  - Resilient JSON extraction and 1-shot repair attempts.
+- **Two-Stage Hybrid AI + CP-SAT Architecture**:
+  1. *Generative AI Stage*: Produces candidate activities in memory with zero premature database mutations.
+  2. *Mathematical CP-SAT Stage*: Solves exact conflict-free, buffer-respecting start/end times with deterministic guarantees.
+- **Adaptive Daily Replanning (Exercise 08)**:
+  - Timezone-aware current wall-clock time detection.
+  - Prevents scheduling any activity in the past when replanning today (`start_time >= current_time`).
+  - Preserves completed and skipped items in place while shifting unfinished flexible tasks forward.
+- **API Usage & Cost Tracking (Exercise 09)**:
+  - SQLite table `api_usage` tracks timestamps, token consumption, latency, and success/failure status.
+  - Automated cost estimation for Claude 3.5 Sonnet and Haiku models.
+  - Streamlit diagnostics expander displays live usage stats and connection test ping.
+- **Streamlit AI Planner Page**:
+  - **Section 1**: Natural-language request prompt, date/role selectors, and solver preference toggles.
+  - **Section 2**: Interactive card review with checkboxes, inline duration/priority editing, and custom activity additions with live capacity gauge.
+  - **Section 3**: Chronological daily timeline visualization with visual badges for fixed, completed, focus, and AI-recommended items.
+  - **Section 4**: Review, manual adjustment conflict validation (`validate_manual_proposals`), atomic SQLite persistence (`apply_ai_plan`), and full discard/reset.
+
 ---
 
 ## Installation & Setup
@@ -108,6 +138,18 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
    pip install -r requirements.txt
    ```
 
+4. **Configure Environment (Optional for Live Anthropic Claude)**:
+   Copy the example environment file:
+   ```bash
+   cp .env.example .env
+   ```
+   Set your API credentials in `.env` (or via environment variables):
+   ```env
+   ANTHROPIC_API_KEY=your_anthropic_api_key_here
+   ANTHROPIC_MODEL=claude-3-5-sonnet-20241022
+   ```
+   *Note: Tempo remains 100% functional offline without an API key using the deterministic CP-SAT Smart Planner and rule-based heuristic AI engine.*
+
 ---
 
 ## Running the Application
@@ -130,4 +172,4 @@ Run the full automated test suite:
 ```bash
 python -m pytest tests/ -v
 ```
-All 289 tests run in isolated temporary SQLite databases.
+All 311 tests run in isolated temporary SQLite databases with mocked LLM calls (zero API credit consumption).

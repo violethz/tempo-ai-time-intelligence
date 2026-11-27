@@ -130,6 +130,21 @@ CREATE INDEX IF NOT EXISTS idx_avail_weekday
     ON availability_windows (weekday);
 CREATE INDEX IF NOT EXISTS idx_goals_active
     ON goals (is_active);
+
+CREATE TABLE IF NOT EXISTS api_usage (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider          TEXT    NOT NULL,
+    model             TEXT    NOT NULL,
+    request_timestamp TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    input_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens     INTEGER NOT NULL DEFAULT 0,
+    duration_seconds  REAL    NOT NULL DEFAULT 0.0,
+    success           INTEGER NOT NULL DEFAULT 1 CHECK (success IN (0, 1)),
+    purpose           TEXT    NOT NULL DEFAULT 'planning'
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_usage_timestamp
+    ON api_usage (request_timestamp);
 """
 
 
