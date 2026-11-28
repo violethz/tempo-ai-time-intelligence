@@ -621,11 +621,11 @@ def get_daily_schedule_view_items(
             bar_color = "#64748b"
             item_type = "break"
         elif is_fixed:
-            subtitle = f"{dur_display} · Fixed appointment"
+            subtitle = f"{dur_display} · 🔒 Fixed Activity"
             bar_color = "#f59e0b"  # Orange
             item_type = "fixed"
         else:
-            subtitle = dur_display
+            subtitle = f"{dur_display} · Flexible Activity"
             bar_color = "#3b82f6"  # Blue
             item_type = "activity"
 

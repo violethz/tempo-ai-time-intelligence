@@ -259,7 +259,7 @@ if nav_selection == "📅 Daily Schedule":
 
         # Fixed vs Flexible scheduling (Ex04)
         new_is_fixed = st.checkbox(
-            "Fixed activity (e.g. appointment, meeting, class)",
+            "🔒 Fixed Activity (e.g. appointment, meeting, class)",
             value=bool(task.is_fixed),
             help="Fixed activities cannot be automatically moved by the AI planner.",
         )
@@ -844,7 +844,7 @@ if nav_selection == "📅 Daily Schedule":
     col_hdr_l, col_hdr_r = st.columns([4, 2])
     with col_hdr_l:
         st.markdown("### 📅 Daily Schedule")
-        st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Activity &nbsp;&nbsp; 🟠 Fixed activity")
+        st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Flexible Activity &nbsp;&nbsp; 🟠 🔒 Fixed Activity")
     with col_hdr_r:
         if st.button("+ Log unplanned activity", icon=":material/add:", help="Retrospectively log an activity not on the schedule (Exercise 08)"):
             log_unplanned_activity_dialog(selected_date)
@@ -898,9 +898,10 @@ if nav_selection == "📅 Daily Schedule":
                                 unsafe_allow_html=True)
 
                 with col_card:
+                    lock_icon = "🔒 " if is_fixed else ""
                     st.html(f"""
                     <div class="ds-card" style="--bar-color: {bar_color};">
-                        <p class="ds-title">{title}</p>
+                        <p class="ds-title">{lock_icon}{title}</p>
                         <p class="ds-subtitle">{subtitle}</p>
                     </div>
                     """)
@@ -987,7 +988,9 @@ if nav_selection == "📅 Daily Schedule":
                                     confirm_archive_task(task_id, occ.get("title", title))
 
                                 if is_fixed:
-                                    st.caption("🔒 Fixed appointment")
+                                    st.caption("🔒 Fixed Activity")
+                                else:
+                                    st.caption("🔄 Flexible Activity")
 
         # -------------------------------------------------------------------
         # Unscheduled Tasks Section (Exercise 06)
@@ -1021,12 +1024,15 @@ if nav_selection == "📅 Daily Schedule":
 
                 meta_parts = [f"{u_dur} min", u_cat, f"{PRIO_ICONS.get(u_prio, '')} {u_prio.capitalize()}"]
                 if u_fixed:
-                    meta_parts.append("🔒 Fixed")
+                    meta_parts.append("🔒 Fixed Activity")
+                else:
+                    meta_parts.append("Flexible Activity")
                 if occ.get("goal_id"):
                     meta_parts.append("🎯 Goal linked")
                 if occ.get("task_type") == "recurring":
                     meta_parts.append("Recurring")
                 u_subtitle = " · ".join(meta_parts)
+                u_lock = "🔒 " if u_fixed else ""
 
                 uc_time, uc_card, uc_actions = st.columns([1.2, 5, 1.5])
                 with uc_time:
@@ -1034,7 +1040,7 @@ if nav_selection == "📅 Daily Schedule":
                 with uc_card:
                     st.html(f"""
                     <div class="ds-card" style="--bar-color: {u_bar};">
-                        <p class="ds-title">{u_title}</p>
+                        <p class="ds-title">{u_lock}{u_title}</p>
                         <p class="ds-subtitle">{u_subtitle}</p>
                     </div>
                     """)
@@ -1186,7 +1192,7 @@ if nav_selection == "📅 Daily Schedule":
 
     # Fixed activity toggle & Goal selector outside form to allow reactive toggles
     add_is_fixed = st.checkbox(
-        "Fixed activity (e.g. appointment, class, meeting)",
+        "🔒 Fixed Activity (e.g. appointment, class, meeting)",
         value=False,
         help="Fixed activities cannot be automatically moved by the AI planner.",
         key="add_is_fixed",
