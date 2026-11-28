@@ -1296,6 +1296,9 @@ elif nav_selection == "⚙️ Planning Preferences":
     # -----------------------------------------------------------------------
     with tab1:
         st.subheader("Personal Profile")
+        if st.session_state.pop("profile_saved_msg", False):
+            st.success("✅ Saved! User profile updated successfully.")
+            st.toast("Saved! User profile updated successfully.", icon="✅")
 
         # Active Saved Profile Overview Card
         saved_roles_display = [VALID_ROLES.get(r, r) for r in current_profile.roles] if current_profile.roles else []
@@ -1352,7 +1355,7 @@ elif nav_selection == "⚙️ Planning Preferences":
                     timezone=p_tz.strip() or "UTC",
                 )
                 save_profile(updated_prof)
-                st.success("User profile saved successfully.")
+                st.session_state["profile_saved_msg"] = True
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
@@ -1391,6 +1394,9 @@ elif nav_selection == "⚙️ Planning Preferences":
 
     with tab2:
         st.subheader("Daily Routine & Rest")
+        if st.session_state.pop("routine_saved_msg", False):
+            st.success("✅ Saved! Daily routine updated successfully.")
+            st.toast("Saved! Daily routine updated successfully.", icon="✅")
 
         w_col, b_col = st.columns(2)
         cur_w = datetime.strptime(current_prefs.wake_up_time, "%H:%M").time()
@@ -1416,31 +1422,20 @@ elif nav_selection == "⚙️ Planning Preferences":
         new_dinner_dur = d_col2.number_input("Dinner duration (minutes)", min_value=0, max_value=240, value=current_prefs.dinner_duration_minutes or 60, step=15)
 
         st.markdown("#### 🚿 Shower & Personal Care")
-        st.caption("Reserve time for daily shower. Shower time is protected in your schedule and excluded from your working capacity.")
         sh_col1, sh_col2 = st.columns(2)
-        cur_shower_t = datetime.strptime(current_prefs.shower_start_time or "07:30", "%H:%M").time()
+        cur_shower_t = datetime.strptime(current_prefs.shower_start_time or "21:30", "%H:%M").time()
         has_shower = current_prefs.shower_start_time is not None and (current_prefs.shower_duration_minutes or 0) > 0
-        enable_shower = sh_col1.checkbox(
-            "Schedule daily shower routine",
-            value=has_shower,
-            help="When enabled, shower time is reserved and excluded from available planning capacity.",
-            key="enable_shower_check",
+        new_shower_t = sh_col1.time_input("Shower start time", value=cur_shower_t, key="new_shower_time")
+        new_shower_dur = sh_col2.number_input(
+            "Shower duration (minutes, 0 to disable)",
+            min_value=0,
+            max_value=180,
+            value=current_prefs.shower_duration_minutes if (current_prefs.shower_duration_minutes is not None) else 30,
+            step=5,
+            key="new_shower_duration",
         )
-        if enable_shower:
-            new_shower_t = sh_col1.time_input("Shower start time", value=cur_shower_t, key="new_shower_time")
-            new_shower_dur = sh_col2.number_input(
-                "Shower duration (minutes)",
-                min_value=5,
-                max_value=180,
-                value=current_prefs.shower_duration_minutes if (current_prefs.shower_duration_minutes and current_prefs.shower_duration_minutes > 0) else 30,
-                step=5,
-                key="new_shower_duration",
-            )
-            saved_shower_start = new_shower_t.strftime("%H:%M")
-            saved_shower_dur = int(new_shower_dur)
-        else:
-            saved_shower_start = None
-            saved_shower_dur = None
+        saved_shower_start = new_shower_t.strftime("%H:%M") if new_shower_dur > 0 else None
+        saved_shower_dur = int(new_shower_dur) if new_shower_dur > 0 else None
 
         st.markdown("#### 📋 Custom Daily Routines")
         st.caption("Add personal routines (e.g. workout, meditation, dog walk). These time blocks will be reserved in your daily schedule and excluded from working capacity.")
@@ -1464,11 +1459,14 @@ elif nav_selection == "⚙️ Planning Preferences":
         else:
             st.info("No custom daily routines configured yet. Click **[+] Add Daily Routine** below to add one.")
 
-        if st.button("➕ Add Daily Routine", icon=":material/add:", help="Add a custom daily routine"):
+        if st.button("Add Daily Routine", icon=":material/add:", help="Add a custom daily routine"):
             add_custom_routine_dialog()
 
         st.divider()
-        if st.button("Save Daily Routine", type="primary"):
+        c_save_btn, c_save_info = st.columns([1.5, 3])
+        with c_save_btn:
+            save_clicked = st.button("Save Daily Routine", type="primary", use_container_width=True)
+        if save_clicked:
             try:
                 new_p = PlanningPreferences(
                     wake_up_time=new_wake.strftime("%H:%M"),
@@ -1488,7 +1486,7 @@ elif nav_selection == "⚙️ Planning Preferences":
                 )
                 save_preferences(new_p)
                 st.session_state["pref_custom_routines"] = list(new_p.custom_routines)
-                st.success("Daily routine saved successfully.")
+                st.session_state["routine_saved_msg"] = True
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
