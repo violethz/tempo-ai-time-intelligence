@@ -5,7 +5,25 @@ Run with:
 """
 
 import streamlit as st
+import sys
 from datetime import date, datetime, time, timedelta
+
+# Silence harmless Windows Proactor connection-reset noise on client browser refresh/close
+if sys.platform.startswith("win"):
+    try:
+        import asyncio.proactor_events
+
+        _orig_call_connection_lost = asyncio.proactor_events._ProactorBasePipeTransport._call_connection_lost
+
+        def _silenced_call_connection_lost(self, exc):
+            try:
+                _orig_call_connection_lost(self, exc)
+            except (ConnectionResetError, OSError):
+                pass
+
+        asyncio.proactor_events._ProactorBasePipeTransport._call_connection_lost = _silenced_call_connection_lost
+    except Exception:
+        pass
 
 try:
     from dotenv import load_dotenv
@@ -94,7 +112,7 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
-nav_options = ["Daily Schedule", "Planning Preferences", "Smart Planner", "AI Planner"]
+nav_options = ["📅 Daily Schedule", "⚙️ Planning Preferences", "🧠 Smart Planner", "✨ AI Planner"]
 default_nav_idx = 0
 if "nav_selection_override" in st.session_state:
     override_val = st.session_state.pop("nav_selection_override")
@@ -144,7 +162,7 @@ def run_status_action(action, occurrence_id):
 # ===========================================================================
 # PAGE 1: DAILY SCHEDULE
 # ===========================================================================
-if nav_selection == "Daily Schedule":
+if nav_selection == "📅 Daily Schedule":
     st.write(f"Today's date: {date.today()}")
 
     selected_date = st.sidebar.date_input("Select a date", value=date.today())
@@ -986,7 +1004,7 @@ if nav_selection == "Daily Schedule":
                 )
             with u_col2:
                 if st.button("Optimize in Smart Planner", icon=":material/psychology:", help="Include eligible unscheduled tasks in CP-SAT optimization"):
-                    st.session_state["nav_selection_override"] = "Smart Planner"
+                    st.session_state["nav_selection_override"] = "🧠 Smart Planner"
                     st.rerun()
 
             PRIO_ICONS = {"high": "🔴", "medium": "🟡", "low": "🟢"}
@@ -1256,7 +1274,7 @@ if nav_selection == "Daily Schedule":
 # ===========================================================================
 # PAGE 2: PLANNING PREFERENCES & USER PROFILE (Ex 05)
 # ===========================================================================
-elif nav_selection == "Planning Preferences":
+elif nav_selection == "⚙️ Planning Preferences":
     st.header("⚙️ Planning Preferences & User Profile")
     st.caption("Configure personal goals, daily routines, availability windows, and workload parameters for the planner.")
 
@@ -1579,7 +1597,7 @@ elif nav_selection == "Planning Preferences":
 # ===========================================================================
 # PAGE 3: SMART PLANNER (Part 09: Mathematical Optimization Engine)
 # ===========================================================================
-elif nav_selection == "Smart Planner":
+elif nav_selection == "🧠 Smart Planner":
     st.header("🧠 Smart Planner (Math Optimization Engine)")
     st.caption("Automatically compute an optimal, constraint-safe daily schedule using Google OR-Tools CP-SAT.")
 
@@ -1858,7 +1876,7 @@ elif nav_selection == "Smart Planner":
 # ===========================================================================
 # PAGE 4: AI PLANNER (Part 10)
 # ===========================================================================
-elif nav_selection == "AI Planner":
+elif nav_selection == "✨ AI Planner":
     from app.ai_ui import render_ai_planner_page
     render_ai_planner_page()
 
