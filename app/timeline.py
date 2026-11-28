@@ -20,6 +20,88 @@ from app.optimizer import (
 from app.profiles import get_availability_windows, get_preferences
 
 
+def compute_gap_free_intervals(
+    gap_start: int,
+    gap_end: int,
+    occupied_intervals: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Given an interval [gap_start, gap_end], calculate genuinely free intervals
+    by subtracting all occupied intervals (meals, routines, personal care, unavailable windows, tasks).
+    Returns list of (start_m, end_m) with duration >= 5 minutes.
+    """
+    if gap_end <= gap_start:
+        return []
+
+    clamped_occ: list[tuple[int, int]] = []
+    for s, e in occupied_intervals:
+        cs = max(gap_start, s)
+        ce = min(gap_end, e)
+        if ce > cs:
+            clamped_occ.append((cs, ce))
+
+    merged_occ = _merge_intervals(clamped_occ)
+
+    free_intervals: list[tuple[int, int]] = []
+    curr = gap_start
+    for occ_s, occ_e in merged_occ:
+        if occ_s > curr:
+            free_intervals.append((curr, occ_s))
+        curr = max(curr, occ_e)
+    if curr < gap_end:
+        free_intervals.append((curr, gap_end))
+
+    return [(s, e) for s, e in free_intervals if (e - s) >= 5]
+
+
+def get_routine_and_break_occupied_intervals(
+    prefs: PlanningPreferences | None,
+    avail_windows: list[Any] | None = None,
+    weekday: int = 0,
+) -> list[tuple[int, int]]:
+    """Collect all routine blocks (lunch, dinner, shower, custom routines) and
+    unavailable windows as occupied intervals.
+    """
+    occupied: list[tuple[int, int]] = []
+    if not prefs:
+        return occupied
+
+    # Lunch
+    if prefs.lunch_start_time and (prefs.lunch_duration_minutes or 0) > 0:
+        ls = _time_to_minutes(prefs.lunch_start_time)
+        occupied.append((ls, ls + prefs.lunch_duration_minutes))
+
+    # Dinner
+    if prefs.dinner_start_time and (prefs.dinner_duration_minutes or 0) > 0:
+        ds = _time_to_minutes(prefs.dinner_start_time)
+        occupied.append((ds, ds + prefs.dinner_duration_minutes))
+
+    # Shower
+    if prefs.shower_start_time and (prefs.shower_duration_minutes or 0) > 0:
+        ss = _time_to_minutes(prefs.shower_start_time)
+        occupied.append((ss, ss + prefs.shower_duration_minutes))
+
+    # Custom routines
+    for cr in (prefs.custom_routines or []):
+        c_start = cr.get("start_time")
+        c_dur = cr.get("duration_minutes") or 0
+        if c_start and c_dur > 0:
+            cs = _time_to_minutes(c_start)
+            occupied.append((cs, cs + c_dur))
+
+    # Unavailable windows
+    if avail_windows:
+        for w in avail_windows:
+            w_day = getattr(w, "weekday", None)
+            is_avail = getattr(w, "is_available", True)
+            if w_day == weekday and not is_avail:
+                ws = _time_to_minutes(w.start_time)
+                we = _time_to_minutes(w.end_time)
+                if we > ws:
+                    occupied.append((ws, we))
+
+    return occupied
+
+
 def get_routine_and_preference_intervals(
     target_date: date,
     prefs: PlanningPreferences | None = None,
@@ -329,20 +411,22 @@ def compute_integrated_daily_timeline(
     ]
     day_tasks.sort(key=lambda x: x["start_m"])
 
-    # Insert buffers / breaks between tasks
+    # Insert buffers / breaks between tasks within genuinely free intervals
     allocated_buffer_intervals: list[tuple[int, int]] = []
+    avail_windows = get_availability_windows(db_path=db_path)
+    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
+
     for i in range(len(day_tasks) - 1):
         curr_e = day_tasks[i]["end_m"]
         next_s = day_tasks[i + 1]["start_m"]
-        gap = next_s - curr_e
-        if gap >= 5:  # Noticeable gap
-            gap_type = "buffer" if gap <= buffer_min else "break"
-            gap_title = (
-                f"⏱️ Transition Buffer ({gap}m)"
-                if gap_type == "buffer"
-                else f"☕ Allocated Break ({gap}m)"
-            )
-            allocated_buffer_intervals.append((curr_e, next_s))
+        if next_s > curr_e:
+            free_ints = compute_gap_free_intervals(curr_e, next_s, routine_occupied)
+            for f_s, f_e in free_ints:
+                # Only allocate buffer if immediately following task without intervening routine/break
+                if abs(f_s - curr_e) <= 2 and buffer_min > 0:
+                    buf_len = min(f_e - f_s, buffer_min)
+                    if buf_len >= 5:
+                        allocated_buffer_intervals.append((f_s, f_s + buf_len))
 
     # Merge overlapping task intervals for accurate non-double-counted occupied minutes
     merged_task_intervals = _merge_intervals(scheduled_task_intervals)
@@ -464,6 +548,9 @@ def get_daily_schedule_view_items(
     """
     if prefs is None:
         prefs = get_preferences(db_path=db_path)
+
+    avail_windows = get_availability_windows(db_path=db_path)
+    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
 
     wake_time = prefs.wake_up_time or "08:00"
     bed_time = prefs.bedtime or "22:00"
@@ -652,66 +739,72 @@ def get_daily_schedule_view_items(
             "notes": row.get("notes"),
         })
 
-        # Gap classification between consecutive activities (Exercise 05)
+        # Gap classification between consecutive activities (Exercise 05 & Prompt 10)
         if i < len(scheduled_occs) - 1:
             next_act = scheduled_occs[i + 1]
             gap_s = act["end_m"]
             gap_e = next_act["start_m"]
-            gap_dur = gap_e - gap_s
+            if gap_e > gap_s:
+                free_intervals = compute_gap_free_intervals(gap_s, gap_e, routine_occupied)
+                buffer_pref = prefs.preferred_transition_buffer or 0
 
-            if gap_dur >= 5:
-                # Check if gap already overlaps lunch, dinner, shower, or custom routines
-                is_lunch_gap = (lunch_s_m != -1 and abs(gap_s - lunch_s_m) <= 5 and abs(gap_e - lunch_e_m) <= 5)
-                is_dinner_gap = (dinner_s_m != -1 and abs(gap_s - dinner_s_m) <= 5 and abs(gap_e - dinner_e_m) <= 5)
-                is_shower_gap = (shower_s_m != -1 and abs(gap_s - shower_s_m) <= 5 and abs(gap_e - shower_e_m) <= 5)
-                is_custom_gap = any(abs(gap_s - cs) <= 5 and abs(gap_e - ce) <= 5 for cs, ce in custom_routine_intervals)
-                if not is_lunch_gap and not is_dinner_gap and not is_shower_gap and not is_custom_gap:
-                    buffer_pref = prefs.preferred_transition_buffer or 0
-                    if buffer_pref > 0 and gap_dur <= buffer_pref:
-                        # Full gap is transition buffer
+                for f_s, f_e in free_intervals:
+                    free_dur = f_e - f_s
+                    if free_dur < 5:
+                        continue
+
+                    # Determine if transition buffer is needed:
+                    # Only add buffer if immediately following a non-break activity
+                    # and not already satisfied by an existing routine or break (Requirement 3)
+                    buffer_needed = 0
+                    if buffer_pref > 0:
+                        if abs(f_s - gap_s) <= 2 and not is_break_task:
+                            buffer_needed = buffer_pref
+                        else:
+                            # Preceded by a routine or break; check if routine duration already satisfies separation
+                            preceding_routine = next(
+                                (r for r in routine_occupied if abs(r[1] - f_s) <= 2),
+                                None,
+                            )
+                            if preceding_routine:
+                                r_dur = preceding_routine[1] - preceding_routine[0]
+                                if r_dur < buffer_pref:
+                                    buffer_needed = buffer_pref - r_dur
+
+                    if buffer_needed > 0:
+                        buf_len = min(free_dur, buffer_needed)
                         items.append({
                             "type": "buffer",
-                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
+                            "time_str": f"{_minutes_to_time(f_s)}–{_minutes_to_time(f_s + buf_len)}",
                             "title": "Transition Buffer",
-                            "subtitle": f"{gap_dur} min",
+                            "subtitle": f"{buf_len} min",
                             "bar_color": "#64748b",
-                            "sort_m": gap_s + 0.05,
+                            "sort_m": f_s + 0.05,
                             "is_routine": True,
-                            "duration_minutes": gap_dur,
+                            "duration_minutes": buf_len,
                         })
-                    elif buffer_pref > 0 and gap_dur > buffer_pref:
-                        # First buffer_pref is transition buffer, remainder is unallocated time
-                        items.append({
-                            "type": "buffer",
-                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_s + buffer_pref)}",
-                            "title": "Transition Buffer",
-                            "subtitle": f"{buffer_pref} min",
-                            "bar_color": "#64748b",
-                            "sort_m": gap_s + 0.05,
-                            "is_routine": True,
-                            "duration_minutes": buffer_pref,
-                        })
-                        items.append({
-                            "type": "unallocated",
-                            "time_str": f"{_minutes_to_time(gap_s + buffer_pref)}–{_minutes_to_time(gap_e)}",
-                            "title": "Unallocated Time",
-                            "subtitle": f"{gap_dur - buffer_pref} min",
-                            "bar_color": "#475569",
-                            "sort_m": gap_s + buffer_pref + 0.05,
-                            "is_routine": True,
-                            "duration_minutes": gap_dur - buffer_pref,
-                        })
+                        rem_dur = free_dur - buf_len
+                        if rem_dur >= 5:
+                            items.append({
+                                "type": "unallocated",
+                                "time_str": f"{_minutes_to_time(f_s + buf_len)}–{_minutes_to_time(f_e)}",
+                                "title": "Unallocated Time",
+                                "subtitle": f"{rem_dur} min",
+                                "bar_color": "#475569",
+                                "sort_m": f_s + buf_len + 0.05,
+                                "is_routine": True,
+                                "duration_minutes": rem_dur,
+                            })
                     else:
-                        # No buffer configured: unallocated time
                         items.append({
                             "type": "unallocated",
-                            "time_str": f"{_minutes_to_time(gap_s)}–{_minutes_to_time(gap_e)}",
+                            "time_str": f"{_minutes_to_time(f_s)}–{_minutes_to_time(f_e)}",
                             "title": "Unallocated Time",
-                            "subtitle": f"{gap_dur} min",
+                            "subtitle": f"{free_dur} min",
                             "bar_color": "#475569",
-                            "sort_m": gap_s + 0.05,
+                            "sort_m": f_s + 0.05,
                             "is_routine": True,
-                            "duration_minutes": gap_dur,
+                            "duration_minutes": free_dur,
                         })
 
     items.sort(key=lambda x: x["sort_m"])
@@ -873,22 +966,37 @@ def compute_day_time_accounting(
                 all_day_tasks.append((sm, min(bed_m, em)))
 
     all_day_tasks.sort(key=lambda x: x[0])
+    avail_windows = get_availability_windows(db_path=db_path)
+    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
     buffer_pref = prefs.preferred_transition_buffer or 0
     buffer_intervals: list[tuple[int, int]] = []
     if buffer_pref > 0 and len(all_day_tasks) > 1:
         for i in range(len(all_day_tasks) - 1):
             curr_end = all_day_tasks[i][1]
             next_start = all_day_tasks[i + 1][0]
-            gap = next_start - curr_end
-            if gap >= 5:
-                buf_len = min(gap, buffer_pref)
-                buffer_intervals.append((curr_end, curr_end + buf_len))
+            if next_start > curr_end:
+                free_ints = compute_gap_free_intervals(curr_end, next_start, routine_occupied)
+                for f_s, f_e in free_ints:
+                    if abs(f_s - curr_end) <= 2:
+                        buf_len = min(f_e - f_s, buffer_pref)
+                        if buf_len > 0:
+                            buffer_intervals.append((f_s, f_s + buf_len))
+                    else:
+                        preceding_routine = next(
+                            (r for r in routine_occupied if abs(r[1] - f_s) <= 2),
+                            None,
+                        )
+                        if preceding_routine:
+                            r_dur = preceding_routine[1] - preceding_routine[0]
+                            if r_dur < buffer_pref:
+                                buf_len = min(f_e - f_s, buffer_pref - r_dur)
+                                if buf_len > 0:
+                                    buffer_intervals.append((f_s, f_s + buf_len))
 
     merged_buffers = _merge_intervals(buffer_intervals)
     buffer_minutes = sum(e - s for s, e in merged_buffers)
 
     # 5. Unavailable waking windows from availability preferences
-    avail_windows = get_availability_windows(db_path=db_path)
     day_avail = [w for w in avail_windows if w.weekday == target_date.weekday() and not w.is_available]
     unavail_intervals: list[tuple[int, int]] = []
     for w in day_avail:

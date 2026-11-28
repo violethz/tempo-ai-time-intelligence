@@ -1,6 +1,6 @@
-# ⏰ Tempo - Personal AI Time Manager
+# ⏰ Tempo - Personal AI Time Intelligence System
 
-Tempo is a Python-based personal time management application built with SQLite and Streamlit.
+Tempo is a personal time management application built with SQLite and Streamlit.
 It is designed to grow into an intelligent, AI-powered personal planner for professionals, students, freelancers, entrepreneurs or any other individuals.
 
 ---
@@ -55,7 +55,7 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 - **Workload Feasibility & Overload Detection**: Backend engine calculates gross waking time, routine deductions, net available planning minutes, and checks for daily/weekly capacity overload and goal weekly fulfillment.
 - **Structured AI Planning Context**: `build_planning_context(target_date)` compiles complete contextual snapshots (`PlanningContext` with user profile, routines, weekly availability, active goals, fixed constraints, flexible tasks, and remaining minutes) serializable to JSON for LLM prompts in Part 09.
 
-### 8. Mathematical Scheduling & Optimization Engine (Part 09)
+### 8. Mathematical Scheduling & Optimization Engine
 - **Google OR-Tools CP-SAT Engine**: Generates optimal, constraint-safe daily schedules deterministically without requiring an LLM or external network APIs.
 - **12 Hard Constraints**:
   1. Fixed appointments are immovable anchors.
@@ -84,8 +84,8 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - Stale proposal detection against fresh SQLite state.
   - Atomic persistence (`apply_proposals()`).
 
-### 9. AI-Powered Personalized Planner (Part 10)
-- **Official Anthropic Python SDK Integration**: Configurable LLM provider (`anthropic`) with support for `claude-3-5-sonnet-20241022` or configurable models, bounded timeouts (30s), typed error handling (401, 429, timeouts, downtime), and zero-credit offline heuristic fallback.
+### 9. AI-Powered Personalized Planner
+- **Official Anthropic Python SDK Integration**: Configurable LLM provider (`anthropic`) with support for `claude-haiku-4-5-20251001` or configurable models, bounded timeouts (30s), typed error handling (401, 429, timeouts, downtime), and zero-credit offline heuristic fallback.
 - **Pydantic Structured Recommendation Models**: Strictly validated inputs/outputs using Pydantic v2:
   - `PlanningIntent`: Parsed natural-language objective, focus areas, energy rhythms, and constraints.
   - `RecommendedActivity`: Actionable activities with durations, categories, priorities, reasoning, and optional goal/role linkages.
@@ -106,7 +106,7 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - Preserves completed and skipped items in place while shifting unfinished flexible tasks forward.
 - **API Usage & Cost Tracking (Exercise 09)**:
   - SQLite table `api_usage` tracks timestamps, token consumption, latency, and success/failure status.
-  - Automated cost estimation for Claude 3.5 Sonnet and Haiku models.
+  - Automated cost estimation for Claude Sonnet and Haiku models.
   - Streamlit diagnostics expander displays live usage stats and connection test ping.
 - **Streamlit AI Planner Page**:
   - **Section 1**: Natural-language request prompt, date/role selectors, and solver preference toggles.
@@ -157,7 +157,7 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
    Set your API credentials in `.env` (or via environment variables):
    ```env
    ANTHROPIC_API_KEY=your_anthropic_api_key_here
-   ANTHROPIC_MODEL=claude-3-5-sonnet-20241022
+   ANTHROPIC_MODEL=claude-haiku-4-5-20251001
    ```
    *Note: Tempo remains 100% functional offline without an API key using the deterministic CP-SAT Smart Planner and rule-based heuristic AI engine.*
 
