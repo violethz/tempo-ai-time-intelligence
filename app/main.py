@@ -7,6 +7,8 @@ Run with:
 import streamlit as st
 import sys
 from datetime import date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
 
 # Silence harmless Windows Proactor connection-reset noise on client browser refresh/close
 if sys.platform.startswith("win"):
@@ -91,6 +93,7 @@ from app.timeline import (
     compute_integrated_daily_timeline,
     format_duration_display,
     get_daily_schedule_view_items,
+    is_current_activity,
     render_preferences_summary_bar,
     render_routine_card,
 )
@@ -194,7 +197,10 @@ if nav_selection == "📅 Daily Schedule":
 
     # 2. Date selection & Preferences
     prefs = get_preferences()
-    selected_date = st.sidebar.date_input("Select a date", value=date.today(), key="sidebar_selected_date")
+    profile = get_profile()
+    if "selected_date" not in st.session_state:
+        st.session_state["selected_date"] = date.today()
+    selected_date = st.session_state["selected_date"]
 
     generate_occurrences(selected_date, selected_date)
     occurrences = [dict(o) for o in get_occurrences(selected_date)]
@@ -203,18 +209,39 @@ if nav_selection == "📅 Daily Schedule":
     metrics = compute_daily_metrics(selected_date)
     timeline_data = compute_integrated_daily_timeline(selected_date, occurrences, prefs=prefs)
 
-    # 3. Date header & compact waking window (Requirement 4 & 6)
+    # 3. Date header & compact waking window (Requirements 1 & 4)
     wake_str = prefs.wake_up_time or "08:00"
     bed_str = prefs.bedtime or "22:00"
-    col_d_left, col_d_right = st.columns([5, 1.2])
+    col_d_left, col_d_right = st.columns([5, 1.8], vertical_alignment="top")
     with col_d_left:
-        st.markdown(f"<h3 style='margin: 0; font-weight: 700; font-size: 1.5rem;'>{selected_date:%A, %B %d, %Y}</h3>", unsafe_allow_html=True)
+        st.markdown(f"<h3 style='margin: 0 0 6px 0; font-weight: 700; font-size: 1.5rem;'>{selected_date:%A, %B %d, %Y}</h3>", unsafe_allow_html=True)
+        with st.container(horizontal=True):
+            if st.button("‹", key="btn_prev_day", help="Previous day"):
+                st.session_state["selected_date"] = selected_date - timedelta(days=1)
+                st.session_state["selected_date_picker"] = st.session_state["selected_date"]
+                st.rerun()
+            if st.button("Today", key="btn_today", help="Today"):
+                st.session_state["selected_date"] = date.today()
+                st.session_state["selected_date_picker"] = st.session_state["selected_date"]
+                st.rerun()
+            if st.button("›", key="btn_next_day", help="Next day"):
+                st.session_state["selected_date"] = selected_date + timedelta(days=1)
+                st.session_state["selected_date_picker"] = st.session_state["selected_date"]
+                st.rerun()
         st.caption(f"☼ {wake_str} — {bed_str} · Waking hours")
     with col_d_right:
-        top_cal = st.date_input("Date picker", value=selected_date, label_visibility="collapsed", key="ds_top_cal_widget")
-        if top_cal != selected_date:
-            st.session_state["sidebar_selected_date"] = top_cal
-            st.rerun()
+        def _on_cal_change():
+            st.session_state["selected_date"] = st.session_state["selected_date_picker"]
+
+        if "selected_date_picker" not in st.session_state or st.session_state["selected_date_picker"] != selected_date:
+            st.session_state["selected_date_picker"] = selected_date
+
+        st.date_input(
+            "Select date",
+            key="selected_date_picker",
+            on_change=_on_cal_change,
+            label_visibility="collapsed",
+        )
 
     # 4. Task progress bar (Green - Requirement 1 & 9)
     total_tasks = len(occurrences)
@@ -812,7 +839,6 @@ if nav_selection == "📅 Daily Schedule":
     # -----------------------------------------------------------------------
     # 📅 Daily Schedule — visual timeline matching design-suggestion.png
     # -----------------------------------------------------------------------
-    view_items = get_daily_schedule_view_items(selected_date, occurrences, prefs=prefs)
     unscheduled = [dict(o) if not isinstance(o, dict) else o for o in occurrences if not o.get("start_time")]
 
     col_hdr_l, col_hdr_r = st.columns([4, 2])
@@ -829,260 +855,350 @@ if nav_selection == "📅 Daily Schedule":
         if st.button("+ Log unplanned activity", icon=":material/add:", help="Retrospectively log an activity not on the schedule (Exercise 08)"):
             log_unplanned_activity_dialog(selected_date)
 
-    # Inject CSS for left-border cards
-    st.html("""
-    <style>
-    .ds-row { display: flex; align-items: flex-start; padding: 5px 0; }
-    .ds-time { min-width: 95px; color: #9ca3af; font-size: 0.85rem; padding-top: 4px; font-variant-numeric: tabular-nums; }
-    .ds-card { border-left: 3px solid var(--bar-color, #64748b); padding-left: 12px; flex: 1; }
-    .ds-card .ds-title { font-weight: 600; font-size: 0.95rem; margin: 0; line-height: 1.3; }
-    .ds-card .ds-subtitle { color: #9ca3af; font-size: 0.8rem; margin: 2px 0 0 0; line-height: 1.2; }
-    </style>
-    """)
+    @st.fragment(run_every=60)
+    def render_daily_schedule_timeline(target_date: date, occs: list[dict[str, Any]], p_prefs: Any, p_profile: Any):
+        view_items = get_daily_schedule_view_items(target_date, occs, prefs=p_prefs)
 
-    if not view_items and not unscheduled:
-        st.info("No routine blocks or tasks scheduled for this date.")
-    else:
-        for item in view_items:
+        tz_str = getattr(p_profile, "timezone", None) or "UTC"
+        try:
+            user_tz = ZoneInfo(tz_str)
+        except Exception:
+            user_tz = ZoneInfo("UTC")
+        now_dt = datetime.now(user_tz)
+
+        # Identify current active activity (at most one)
+        active_idx = None
+        if target_date == now_dt.date():
+            for idx, item in enumerate(view_items):
+                if is_current_activity(item, target_date, now_dt):
+                    if active_idx is None:
+                        active_idx = idx
+                    elif not item.get("is_routine") and view_items[active_idx].get("is_routine"):
+                        active_idx = idx
+
+        # Inject CSS for left-border cards, shared row layout, NOW highlight, and status buttons
+        st.html("""
+        <style>
+        .ds-card {
+            border-left: 3px solid var(--bar-color, #64748b);
+            padding-left: 12px;
+            min-height: 28px;
+        }
+        .ds-card .ds-title {
+            font-weight: 600;
+            font-size: 0.95rem;
+            margin: 0;
+            line-height: 1.3;
+        }
+        .ds-card .ds-subtitle {
+            color: #9ca3af;
+            font-size: 0.8rem;
+            margin: 2px 0 0 0;
+            line-height: 1.2;
+        }
+        /* Shared row alignment & NOW highlight */
+        div[class*="st-key-ds_row_"] {
+            border: 1px solid transparent !important;
+            border-radius: 8px !important;
+            padding: 5px 10px !important;
+            margin-bottom: 3px !important;
+        }
+        div[class*="st-key-ds_active_"] {
+            border: 1px solid rgba(255, 255, 255, 0.22) !important;
+            background-color: rgba(255, 255, 255, 0.04) !important;
+            border-radius: 8px !important;
+            padding: 5px 10px !important;
+            margin-bottom: 3px !important;
+        }
+        /* Status icon button colors */
+        div[class*="st-key-ds_done_"] button {
+            color: #10b981 !important;
+        }
+        div[class*="st-key-ds_done_"] button:hover {
+            color: #059669 !important;
+        }
+        div[class*="st-key-ds_skip_"] button {
+            color: #f59e0b !important;
+        }
+        div[class*="st-key-ds_skip_"] button:hover {
+            color: #d97706 !important;
+        }
+        div[class*="st-key-ds_pending_"] button {
+            color: #9ca3af !important;
+        }
+        div[class*="st-key-ds_pending_"] button:hover {
+            color: #e5e7eb !important;
+        }
+        </style>
+        """)
+
+        if not view_items:
+            st.info("No routine blocks or tasks scheduled for this date.")
+            return
+
+        for idx, item in enumerate(view_items):
             item_type = item.get("type", "")
             is_routine = item.get("is_routine", False)
             bar_color = item.get("bar_color", "#64748b")
             time_str = item.get("time_str", "")
             title = item.get("title", "")
             subtitle = item.get("subtitle", "")
+            is_now = (idx == active_idx)
+            container_key = f"ds_active_{idx}" if is_now else f"ds_row_{idx}"
 
-            if is_routine or item_type in ("buffer", "unallocated"):
-                # Routine, buffer, and unallocated items: time + card, no action buttons
-                st.html(f"""
-                <div class="ds-row">
-                    <div class="ds-time">{time_str}</div>
-                    <div class="ds-card" style="--bar-color: {bar_color};">
-                        <p class="ds-title">{title}</p>
-                        <p class="ds-subtitle">{subtitle}</p>
-                    </div>
-                </div>
-                """)
-            else:
-                # Activity / Fixed activity / Break: time + card + compact action icons
-                occ = item.get("occurrence", {})
-                occ_id = occ.get("id")
-                task_id = occ.get("task_id")
-                status = item.get("status", "pending")
-                is_fixed = item.get("is_fixed", False)
-                dur = item.get("duration_minutes") or 30
-
-                col_time, col_card, col_actions = st.columns([1.2, 5, 1.5])
+            with st.container(key=container_key):
+                col_time, col_card, col_actions = st.columns([1.1, 5.4, 1.1], vertical_alignment="center")
 
                 with col_time:
-                    st.markdown(f"<span style='color:#9ca3af;font-size:0.85rem;font-variant-numeric:tabular-nums;'>{time_str}</span>",
-                                unsafe_allow_html=True)
+                    if is_now:
+                        st.markdown(
+                            f"<div style='font-size: 0.85rem; font-variant-numeric: tabular-nums; line-height: 1.3;'>"
+                            f"<span style='color: #ffffff; font-weight: 600;'>{time_str}</span><br>"
+                            f"<span style='color: #3b82f6; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.5px;'>● NOW</span>"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.markdown(
+                            f"<div style='color: #9ca3af; font-size: 0.85rem; font-variant-numeric: tabular-nums; line-height: 1.3;'>"
+                            f"{time_str}"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
 
                 with col_card:
-                    lock_icon = "🔒 " if is_fixed else ""
-                    st.html(f"""
-                    <div class="ds-card" style="--bar-color: {bar_color};">
-                        <p class="ds-title">{lock_icon}{title}</p>
-                        <p class="ds-subtitle">{subtitle}</p>
-                    </div>
-                    """)
+                    if is_routine or item_type in ("buffer", "unallocated"):
+                        st.html(f"""
+                        <div class="ds-card" style="--bar-color: {bar_color};">
+                            <p class="ds-title">{title}</p>
+                            <p class="ds-subtitle">{subtitle}</p>
+                        </div>
+                        """)
+                    else:
+                        occ = item.get("occurrence", {})
+                        status = item.get("status", "pending")
+                        is_fixed = item.get("is_fixed", False)
+                        lock_icon = "🔒 " if is_fixed else ""
+
+                        if status == "completed":
+                            title_html = f"<p class='ds-title' style='text-decoration: line-through; color: #6b7280;'>{lock_icon}{title}</p>"
+                        elif status == "skipped":
+                            title_html = f"<p class='ds-title' style='color: #6b7280;'>{lock_icon}{title}</p>"
+                        else:
+                            title_html = f"<p class='ds-title'>{lock_icon}{title}</p>"
+
+                        st.html(f"""
+                        <div class="ds-card" style="--bar-color: {bar_color};">
+                            {title_html}
+                            <p class="ds-subtitle">{subtitle}</p>
+                        </div>
+                        """)
 
                 with col_actions:
-                    if occ_id is not None:
-                        act_cols = st.columns([1, 1])
-                        with act_cols[0]:
-                            if status == "completed":
-                                if st.button("", key=f"ds_done_{occ_id}",
-                                             icon=":material/check_circle:",
-                                             type="primary",
-                                             help="Completed (click to reopen)"):
-                                    run_status_action(reopen_occurrence, occ_id)
-                            elif status == "skipped":
-                                if st.button("", key=f"ds_skip_{occ_id}",
-                                             icon=":material/skip_next:",
-                                             type="primary",
-                                             help="Skipped (click to reopen)"):
-                                    run_status_action(reopen_occurrence, occ_id)
-                            else:
-                                if st.button("", key=f"ds_complete_{occ_id}",
-                                             icon=":material/radio_button_unchecked:",
-                                             help="Quick complete with planned duration"):
-                                    run_status_action(complete_occurrence, occ_id)
+                    if not is_routine and item_type not in ("buffer", "unallocated"):
+                        occ = item.get("occurrence", {})
+                        occ_id = occ.get("id")
+                        task_id = occ.get("task_id")
+                        status = item.get("status", "pending")
+                        is_fixed = item.get("is_fixed", False)
+                        dur = item.get("duration_minutes") or 30
 
-                        with act_cols[1]:
-                            with st.popover("⋮", use_container_width=True, help="More actions"):
-                                if status == "pending":
-                                    if st.button("Complete with details...", key=f"pop_comp_det_{occ_id}",
-                                                 icon=":material/task_alt:",
-                                                 help="Record actual duration, times, and notes"):
-                                        complete_occurrence_dialog(occ_id, occ.get("title", title), dur)
-                                    if st.button("Quick complete", key=f"pop_comp_{occ_id}",
-                                                 icon=":material/check:",
-                                                 help="Complete with planned duration"):
-                                        run_status_action(complete_occurrence, occ_id)
-                                    if st.button("Skip activity", key=f"pop_skip_{occ_id}",
-                                                 icon=":material/skip_next:",
-                                                 help="Mark activity as skipped"):
-                                        run_status_action(skip_occurrence, occ_id)
-                                elif status == "completed":
-                                    if st.button("Edit completion history", key=f"pop_edithist_{occ_id}",
-                                                 icon=":material/history_edu:",
-                                                 help="Update actual duration or notes"):
-                                        edit_history_dialog(occ_id, occ.get("title", title), occ.get("actual_minutes"), occ.get("notes"))
-                                    if st.button("Reopen activity", key=f"pop_reopen_{occ_id}",
-                                                 icon=":material/undo:",
-                                                 help="Reopen to pending status"):
+                        if occ_id is not None:
+                            act_cols = st.columns([1, 1], vertical_alignment="center")
+                            with act_cols[0]:
+                                if status == "completed":
+                                    if st.button("", key=f"ds_done_{occ_id}",
+                                                 icon=":material/check_circle:",
+                                                 help="Completed (click to reopen)"):
                                         run_status_action(reopen_occurrence, occ_id)
                                 elif status == "skipped":
-                                    if st.button("Reopen activity", key=f"pop_reopen2_{occ_id}",
-                                                 icon=":material/undo:",
-                                                 help="Reopen to pending status"):
+                                    if st.button("", key=f"ds_skip_{occ_id}",
+                                                 icon=":material/skip_next:",
+                                                 help="Skipped (click to reopen)"):
                                         run_status_action(reopen_occurrence, occ_id)
-
-                                if st.button("Edit activity", key=f"pop_edit_{occ_id}",
-                                             icon=":material/edit:",
-                                             help="Edit task properties"):
-                                    edit_task_dialog(task_id)
-
-                                if status == "pending":
-                                    if st.button("Reschedule", key=f"pop_resched_{occ_id}",
-                                                 icon=":material/schedule:",
-                                                 help="Change date, time, or duration"):
-                                        reschedule_occurrence_dialog(
-                                            occurrence_id=occ_id,
-                                            task_title=occ.get("title", title),
-                                            current_date=occ.get("scheduled_date"),
-                                            current_start=occ.get("start_time"),
-                                            current_duration=dur,
-                                            current_is_fixed=is_fixed,
-                                        )
-
-                                is_recurring = occ.get("task_type") == "recurring"
-                                if st.button("Delete...", key=f"pop_del_{occ_id}",
-                                             icon=":material/delete:",
-                                             help="Delete single occurrence or entire task"):
-                                    confirm_delete_occurrence_or_task(occ_id, task_id, occ.get("title", title), is_recurring)
-
-                                if st.button("Archive task", key=f"pop_arch_{occ_id}",
-                                             icon=":material/inventory_2:",
-                                             help="Archive task from active schedule"):
-                                    confirm_archive_task(task_id, occ.get("title", title))
-
-                                if is_fixed:
-                                    st.caption("🔒 Fixed Activity")
                                 else:
-                                    st.caption("🔄 Flexible Activity")
+                                    if st.button("", key=f"ds_pending_{occ_id}",
+                                                 icon=":material/radio_button_unchecked:",
+                                                 help="Mark as complete"):
+                                        run_status_action(complete_occurrence, occ_id)
 
-        # -------------------------------------------------------------------
-        # Unscheduled Tasks Section (Exercise 06)
-        # -------------------------------------------------------------------
-        if unscheduled:
-            st.divider()
-            total_unsched_min = sum(o.get("estimated_minutes") or 30 for o in unscheduled)
-            u_col1, u_col2 = st.columns([4, 2])
-            with u_col1:
-                st.markdown(f"#### 📋 Unscheduled Tasks ({len(unscheduled)})")
-                st.caption(
-                    f"Estimated workload: **{format_duration_display(total_unsched_min)}** · "
-                    "Not consuming scheduled calendar slots until a time slot is assigned."
-                )
-            with u_col2:
-                if st.button("Optimize in Smart Planner", icon=":material/psychology:", help="Include eligible unscheduled tasks in CP-SAT optimization"):
-                    st.session_state["nav_selection_override"] = "🧠 Smart Planner"
-                    st.rerun()
+                            with act_cols[1]:
+                                with st.popover("⋮", help="More actions"):
+                                    if status == "pending":
+                                        if st.button("Complete with details...", key=f"pop_comp_det_{occ_id}",
+                                                     icon=":material/task_alt:",
+                                                     help="Record actual duration, times, and notes"):
+                                            complete_occurrence_dialog(occ_id, occ.get("title", title), dur)
+                                        if st.button("Quick complete", key=f"pop_comp_{occ_id}",
+                                                     icon=":material/check:",
+                                                     help="Complete with planned duration"):
+                                            run_status_action(complete_occurrence, occ_id)
+                                        if st.button("Skip activity", key=f"pop_skip_{occ_id}",
+                                                     icon=":material/skip_next:",
+                                                     help="Mark activity as skipped"):
+                                            run_status_action(skip_occurrence, occ_id)
+                                    elif status == "completed":
+                                        if st.button("Edit completion history", key=f"pop_edithist_{occ_id}",
+                                                     icon=":material/history_edu:",
+                                                     help="Update actual duration or notes"):
+                                            edit_history_dialog(occ_id, occ.get("title", title), occ.get("actual_minutes"), occ.get("notes"))
+                                        if st.button("Reopen activity", key=f"pop_reopen_{occ_id}",
+                                                     icon=":material/undo:",
+                                                     help="Reopen to pending status"):
+                                            run_status_action(reopen_occurrence, occ_id)
+                                    elif status == "skipped":
+                                        if st.button("Reopen activity", key=f"pop_reopen2_{occ_id}",
+                                                     icon=":material/undo:",
+                                                     help="Reopen to pending status"):
+                                            run_status_action(reopen_occurrence, occ_id)
 
-            PRIO_ICONS = {"high": "🔴", "medium": "🟡", "low": "🟢"}
-            for occ in unscheduled:
-                u_id = occ["id"]
-                u_tid = occ["task_id"]
-                u_dur = occ.get("estimated_minutes") or 30
-                u_title = occ.get("title", "Task")
-                u_prio = str(occ.get("priority", "medium")).lower()
-                u_cat = occ.get("category") or "General"
-                u_fixed = bool(occ.get("is_fixed", False))
-                u_status = occ.get("status", "pending")
-                u_bar = "#f59e0b" if u_fixed else "#3b82f6"
+                                    if st.button("Edit activity", key=f"pop_edit_{occ_id}",
+                                                 icon=":material/edit:",
+                                                 help="Edit task properties"):
+                                        edit_task_dialog(task_id)
 
-                meta_parts = [f"{u_dur} min", u_cat, f"{PRIO_ICONS.get(u_prio, '')} {u_prio.capitalize()}"]
-                if u_fixed:
-                    meta_parts.append("🔒 Fixed Activity")
-                else:
-                    meta_parts.append("Flexible Activity")
-                if occ.get("goal_id"):
-                    meta_parts.append("🎯 Goal linked")
-                if occ.get("task_type") == "recurring":
-                    meta_parts.append("Recurring")
-                u_subtitle = " · ".join(meta_parts)
-                u_lock = "🔒 " if u_fixed else ""
+                                    if status == "pending":
+                                        if st.button("Reschedule", key=f"pop_resched_{occ_id}",
+                                                     icon=":material/schedule:",
+                                                     help="Change date, time, or duration"):
+                                            reschedule_occurrence_dialog(
+                                                occurrence_id=occ_id,
+                                                task_title=occ.get("title", title),
+                                                current_date=occ.get("scheduled_date"),
+                                                current_start=occ.get("start_time"),
+                                                current_duration=dur,
+                                                current_is_fixed=is_fixed,
+                                            )
 
-                uc_time, uc_card, uc_actions = st.columns([1.2, 5, 1.5])
-                with uc_time:
-                    st.markdown("<span style='color:#9ca3af;font-size:0.85rem;'>Unscheduled</span>", unsafe_allow_html=True)
-                with uc_card:
-                    st.html(f"""
-                    <div class="ds-card" style="--bar-color: {u_bar};">
-                        <p class="ds-title">{u_lock}{u_title}</p>
-                        <p class="ds-subtitle">{u_subtitle}</p>
-                    </div>
-                    """)
-                with uc_actions:
-                    ua_c1, ua_c2 = st.columns([1, 1])
-                    with ua_c1:
-                        if st.button("", key=f"unsched_sch_{u_id}", icon=":material/schedule:", help="Assign scheduled start time"):
-                            reschedule_occurrence_dialog(
-                                occurrence_id=u_id,
-                                task_title=u_title,
-                                current_date=occ.get("scheduled_date"),
-                                current_start=None,
-                                current_duration=u_dur,
-                                current_is_fixed=u_fixed,
-                            )
-                    with ua_c2:
-                        with st.popover("⋮", use_container_width=True, help="More options for unscheduled task"):
-                            if st.button("Edit activity", key=f"u_edit_{u_id}", icon=":material/edit:", help="Edit task properties"):
-                                edit_task_dialog(u_tid)
-                            is_rec = occ.get("task_type") == "recurring"
-                            if st.button("Delete...", key=f"u_del_{u_id}", icon=":material/delete:", help="Delete occurrence or task"):
-                                confirm_delete_occurrence_or_task(u_id, u_tid, u_title, is_rec)
-                            if st.button("Archive task", key=f"u_arch_{u_id}", icon=":material/inventory_2:", help="Archive task"):
-                                confirm_archive_task(u_tid, u_title)
+                                    is_recurring = occ.get("task_type") == "recurring"
+                                    if st.button("Delete...", key=f"pop_del_{occ_id}",
+                                                 icon=":material/delete:",
+                                                 help="Delete single occurrence or entire task"):
+                                        confirm_delete_occurrence_or_task(occ_id, task_id, occ.get("title", title), is_recurring)
 
-        # -------------------------------------------------------------------
-        # Comprehensive 24-Hour Time Accounting Breakdown (Exercise 07)
-        # -------------------------------------------------------------------
-        accounting = compute_day_time_accounting(selected_date, occurrences, prefs=prefs)
-        with st.expander("⏱️ 24-Hour Time Accounting & Capacity Breakdown", expanded=False):
-            st.caption("Exact, non-overlapping partition of the 1,440-minute day + actual time tracking.")
+                                    if st.button("Archive task", key=f"pop_arch_{occ_id}",
+                                                 icon=":material/inventory_2:",
+                                                 help="Archive task from active schedule"):
+                                        confirm_archive_task(task_id, occ.get("title", title))
 
-            ac1, ac2, ac3, ac4 = st.columns(4)
-            ac1.metric("Waking Window", f"{prefs.wake_up_time or '07:00'} – {prefs.bedtime or '23:00'}", f"{accounting['waking_minutes']} min")
-            ac2.metric("Sleep / Rest", f"{accounting['sleep_minutes']} min", f"{accounting['sleep_minutes']/60:.1f}h")
-            routine_total = accounting.get("routine_minutes", accounting["meal_minutes"])
-            ac3.metric("Routines & Meals", f"{routine_total} min", f"{routine_total/60:.1f}h")
-            ac4.metric("Transition Buffers", f"{accounting['transition_buffer_minutes']} min")
+                                    if is_fixed:
+                                        st.caption("🔒 Fixed Activity")
+                                    else:
+                                        st.caption("🔄 Flexible Activity")
 
-            ac5, ac6, ac7, ac8 = st.columns(4)
-            ac5.metric("Scheduled Fixed", f"{accounting['scheduled_fixed_minutes']} min")
-            ac6.metric("Scheduled Flexible", f"{accounting['scheduled_flexible_minutes']} min")
-            ac7.metric("Planned Breaks", f"{accounting['planned_break_minutes']} min")
-            ac8.metric("Unallocated Time", f"{accounting['unallocated_minutes']} min", f"{accounting['unallocated_minutes']/60:.1f}h")
+    render_daily_schedule_timeline(selected_date, occurrences, prefs, profile)
 
-            st.markdown(f"""
-            <div style="font-size: 0.82rem; color: #9ca3af; margin: 4px 0 12px 0;">
-                ✓ 24-Hour Balance Check: Sleep ({accounting['sleep_minutes']}m) + Routines/Meals ({routine_total}m) + Fixed ({accounting['scheduled_fixed_minutes']}m) + Flexible ({accounting['scheduled_flexible_minutes']}m) + Breaks ({accounting['planned_break_minutes']}m) + Buffers ({accounting['transition_buffer_minutes']}m) + Unavailable ({accounting['unavailable_waking_minutes']}m) + Unallocated ({accounting['unallocated_minutes']}m) = <b>{accounting['accounting_sum']} / 1,440 min (100%)</b>
-            </div>
-            """, unsafe_allow_html=True)
+    # -------------------------------------------------------------------
+    # Unscheduled Tasks Section (Exercise 06)
+    # -------------------------------------------------------------------
+    if unscheduled:
+        st.divider()
+        total_unsched_min = sum(o.get("estimated_minutes") or 30 for o in unscheduled)
+        u_col1, u_col2 = st.columns([4, 2])
+        with u_col1:
+            st.markdown(f"#### 📋 Unscheduled Tasks ({len(unscheduled)})")
+            st.caption(
+                f"Estimated workload: **{format_duration_display(total_unsched_min)}** · "
+                "Not consuming scheduled calendar slots until a time slot is assigned."
+            )
+        with u_col2:
+            if st.button("Optimize in Smart Planner", icon=":material/psychology:", help="Include eligible unscheduled tasks in CP-SAT optimization"):
+                st.session_state["nav_selection_override"] = "🧠 Smart Planner"
+                st.rerun()
 
-            st.markdown("##### 📊 Actual Time & Remaining Capacity (Exercise 07)")
-            rc1, rc2, rc3, rc4 = st.columns(4)
-            rc1.metric("Recorded Actual Time", f"{accounting['total_recorded_actual_minutes']} min", f"{accounting['completed_count']} completed")
-            rc2.metric("Remaining Capacity", f"{accounting['remaining_available_scheduling_capacity']} min", "Forward available" if selected_date >= date.today() else "Historical (0m)")
-            rc3.metric("Productive Allowance", f"{accounting['remaining_productive_time_allowance']} min", f"of {accounting['daily_productive_limit']}m limit")
-            rc4.metric("Unscheduled Workload", f"{accounting['estimated_unscheduled_workload_minutes']} min", "Estimated (calendar-independent)")
+        PRIO_ICONS = {"high": "🔴", "medium": "🟡", "low": "🟢"}
+        for occ in unscheduled:
+            u_id = occ["id"]
+            u_tid = occ["task_id"]
+            u_dur = occ.get("estimated_minutes") or 30
+            u_title = occ.get("title", "Task")
+            u_prio = str(occ.get("priority", "medium")).lower()
+            u_cat = occ.get("category") or "General"
+            u_fixed = bool(occ.get("is_fixed", False))
+            u_status = occ.get("status", "pending")
+            u_bar = "#f59e0b" if u_fixed else "#3b82f6"
 
-            if accounting["actual_by_category"]:
-                st.caption("Actual time by category: " + ", ".join(f"**{cat}**: {m}m" for cat, m in accounting["actual_by_category"].items()))
-            if accounting["missing_actual_count"] > 0:
-                st.caption(f"ℹ️ {accounting['missing_actual_count']} completed activity{' has' if accounting['missing_actual_count'] == 1 else 'ies have'} no actual duration recorded.")
+            meta_parts = [f"{u_dur} min", u_cat, f"{PRIO_ICONS.get(u_prio, '')} {u_prio.capitalize()}"]
+            if u_fixed:
+                meta_parts.append("🔒 Fixed Activity")
+            else:
+                meta_parts.append("Flexible Activity")
+            if occ.get("goal_id"):
+                meta_parts.append("🎯 Goal linked")
+            if occ.get("task_type") == "recurring":
+                meta_parts.append("Recurring")
+            u_subtitle = " · ".join(meta_parts)
+            u_lock = "🔒 " if u_fixed else ""
+
+            uc_time, uc_card, uc_actions = st.columns([1.2, 5, 1.5])
+            with uc_time:
+                st.markdown("<span style='color:#9ca3af;font-size:0.85rem;'>Unscheduled</span>", unsafe_allow_html=True)
+            with uc_card:
+                st.html(f"""
+                <div class="ds-card" style="--bar-color: {u_bar};">
+                    <p class="ds-title">{u_lock}{u_title}</p>
+                    <p class="ds-subtitle">{u_subtitle}</p>
+                </div>
+                """)
+            with uc_actions:
+                ua_c1, ua_c2 = st.columns([1, 1])
+                with ua_c1:
+                    if st.button("", key=f"unsched_sch_{u_id}", icon=":material/schedule:", help="Assign scheduled start time"):
+                        reschedule_occurrence_dialog(
+                            occurrence_id=u_id,
+                            task_title=u_title,
+                            current_date=occ.get("scheduled_date"),
+                            current_start=None,
+                            current_duration=u_dur,
+                            current_is_fixed=u_fixed,
+                        )
+                with ua_c2:
+                    with st.popover("⋮", use_container_width=True, help="More options for unscheduled task"):
+                        if st.button("Edit activity", key=f"u_edit_{u_id}", icon=":material/edit:", help="Edit task properties"):
+                            edit_task_dialog(u_tid)
+                        is_rec = occ.get("task_type") == "recurring"
+                        if st.button("Delete...", key=f"u_del_{u_id}", icon=":material/delete:", help="Delete occurrence or task"):
+                            confirm_delete_occurrence_or_task(u_id, u_tid, u_title, is_rec)
+                        if st.button("Archive task", key=f"u_arch_{u_id}", icon=":material/inventory_2:", help="Archive task"):
+                            confirm_archive_task(u_tid, u_title)
+
+    # -------------------------------------------------------------------
+    # Comprehensive 24-Hour Time Accounting Breakdown (Exercise 07)
+    # -------------------------------------------------------------------
+    accounting = compute_day_time_accounting(selected_date, occurrences, prefs=prefs)
+    with st.expander("⏱️ 24-Hour Time Accounting & Capacity Breakdown", expanded=False):
+        st.caption("Exact, non-overlapping partition of the 1,440-minute day + actual time tracking.")
+
+        ac1, ac2, ac3, ac4 = st.columns(4)
+        ac1.metric("Waking Window", f"{prefs.wake_up_time or '07:00'} – {prefs.bedtime or '23:00'}", f"{accounting['waking_minutes']} min")
+        ac2.metric("Sleep / Rest", f"{accounting['sleep_minutes']} min", f"{accounting['sleep_minutes']/60:.1f}h")
+        routine_total = accounting.get("routine_minutes", accounting["meal_minutes"])
+        ac3.metric("Routines & Meals", f"{routine_total} min", f"{routine_total/60:.1f}h")
+        ac4.metric("Transition Buffers", f"{accounting['transition_buffer_minutes']} min")
+
+        ac5, ac6, ac7, ac8 = st.columns(4)
+        ac5.metric("Scheduled Fixed", f"{accounting['scheduled_fixed_minutes']} min")
+        ac6.metric("Scheduled Flexible", f"{accounting['scheduled_flexible_minutes']} min")
+        ac7.metric("Planned Breaks", f"{accounting['planned_break_minutes']} min")
+        ac8.metric("Unallocated Time", f"{accounting['unallocated_minutes']} min", f"{accounting['unallocated_minutes']/60:.1f}h")
+
+        st.markdown(f"""
+        <div style="font-size: 0.82rem; color: #9ca3af; margin-4px 0 12px 0;">
+            ✓ 24-Hour Balance Check: Sleep ({accounting['sleep_minutes']}m) + Routines/Meals ({routine_total}m) + Fixed ({accounting['scheduled_fixed_minutes']}m) + Flexible ({accounting['scheduled_flexible_minutes']}m) + Breaks ({accounting['planned_break_minutes']}m) + Buffers ({accounting['transition_buffer_minutes']}m) + Unavailable ({accounting['unavailable_waking_minutes']}m) + Unallocated ({accounting['unallocated_minutes']}m) = <b>{accounting['accounting_sum']} / 1,440 min (100%)</b>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("##### 📊 Actual Time & Remaining Capacity (Exercise 07)")
+        rc1, rc2, rc3, rc4 = st.columns(4)
+        rc1.metric("Recorded Actual Time", f"{accounting['total_recorded_actual_minutes']} min", f"{accounting['completed_count']} completed")
+        rc2.metric("Remaining Capacity", f"{accounting['remaining_available_scheduling_capacity']} min", "Forward available" if selected_date >= date.today() else "Historical (0m)")
+        rc3.metric("Productive Allowance", f"{accounting['remaining_productive_time_allowance']} min", f"of {accounting['daily_productive_limit']}m limit")
+        rc4.metric("Unscheduled Workload", f"{accounting['estimated_unscheduled_workload_minutes']} min", "Estimated (calendar-independent)")
+
+        if accounting["actual_by_category"]:
+            st.caption("Actual time by category: " + ", ".join(f"**{cat}**: {m}m" for cat, m in accounting["actual_by_category"].items()))
+        if accounting["missing_actual_count"] > 0:
+            st.caption(f"ℹ️ {accounting['missing_actual_count']} completed activity{' has' if accounting['missing_actual_count'] == 1 else 'ies have'} no actual duration recorded.")
 
     # -----------------------------------------------------------------------
     # Add a new task Form

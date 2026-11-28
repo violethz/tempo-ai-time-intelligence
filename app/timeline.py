@@ -564,9 +564,11 @@ def get_daily_schedule_view_items(
         "type": "routine_marker",
         "time_str": wake_time,
         "title": "Wake up",
-        "subtitle": "From Planning Preferences",
+        "subtitle": "Daily routine",
         "bar_color": "#64748b",
         "sort_m": wake_m - 0.1,
+        "start_m": wake_m,
+        "end_m": wake_m,
         "is_routine": True,
     })
 
@@ -581,9 +583,11 @@ def get_daily_schedule_view_items(
             "type": "routine_personal",
             "time_str": f"{shower_start}–{_minutes_to_time(shower_e_m)}",
             "title": "🚿 Shower",
-            "subtitle": "From Planning Preferences",
+            "subtitle": "Daily routine",
             "bar_color": "#64748b",
             "sort_m": shower_s_m,
+            "start_m": shower_s_m,
+            "end_m": shower_e_m,
             "duration_minutes": shower_dur,
             "is_routine": True,
         })
@@ -599,9 +603,11 @@ def get_daily_schedule_view_items(
             "type": "routine_meal",
             "time_str": f"{lunch_start}–{_minutes_to_time(lunch_e_m)}",
             "title": "Lunch",
-            "subtitle": "From Planning Preferences",
+            "subtitle": "Daily routine",
             "bar_color": "#64748b",
             "sort_m": lunch_s_m,
+            "start_m": lunch_s_m,
+            "end_m": lunch_e_m,
             "duration_minutes": lunch_dur,
             "is_routine": True,
         })
@@ -617,9 +623,11 @@ def get_daily_schedule_view_items(
             "type": "routine_meal",
             "time_str": f"{dinner_start}–{_minutes_to_time(dinner_e_m)}",
             "title": "Dinner",
-            "subtitle": "From Planning Preferences",
+            "subtitle": "Daily routine",
             "bar_color": "#64748b",
             "sort_m": dinner_s_m,
+            "start_m": dinner_s_m,
+            "end_m": dinner_e_m,
             "duration_minutes": dinner_dur,
             "is_routine": True,
         })
@@ -639,9 +647,11 @@ def get_daily_schedule_view_items(
                 "type": "routine_custom",
                 "time_str": f"{c_start}–{_minutes_to_time(ce_m)}",
                 "title": f"{icon} {title}",
-                "subtitle": "From Planning Preferences",
+                "subtitle": "Daily routine",
                 "bar_color": "#64748b",
                 "sort_m": cs_m,
+                "start_m": cs_m,
+                "end_m": ce_m,
                 "duration_minutes": c_dur,
                 "is_routine": True,
             })
@@ -651,9 +661,11 @@ def get_daily_schedule_view_items(
         "type": "routine_marker",
         "time_str": bed_time,
         "title": "Bedtime",
-        "subtitle": "From Planning Preferences",
+        "subtitle": "Daily routine",
         "bar_color": "#64748b",
         "sort_m": bed_m + 0.1,
+        "start_m": bed_m,
+        "end_m": bed_m,
         "is_routine": True,
     })
 
@@ -729,6 +741,8 @@ def get_daily_schedule_view_items(
             "subtitle": subtitle,
             "bar_color": bar_color,
             "sort_m": act["start_m"],
+            "start_m": act["start_m"],
+            "end_m": act["end_m"],
             "occurrence": row,
             "is_routine": False,
             "is_fixed": is_fixed,
@@ -780,6 +794,8 @@ def get_daily_schedule_view_items(
                             "subtitle": f"{buf_len} min",
                             "bar_color": "#64748b",
                             "sort_m": f_s + 0.05,
+                            "start_m": f_s,
+                            "end_m": f_s + buf_len,
                             "is_routine": True,
                             "duration_minutes": buf_len,
                         })
@@ -792,6 +808,8 @@ def get_daily_schedule_view_items(
                                 "subtitle": f"{rem_dur} min",
                                 "bar_color": "#475569",
                                 "sort_m": f_s + buf_len + 0.05,
+                                "start_m": f_s + buf_len,
+                                "end_m": f_e,
                                 "is_routine": True,
                                 "duration_minutes": rem_dur,
                             })
@@ -803,12 +821,55 @@ def get_daily_schedule_view_items(
                             "subtitle": f"{free_dur} min",
                             "bar_color": "#475569",
                             "sort_m": f_s + 0.05,
+                            "start_m": f_s,
+                            "end_m": f_e,
                             "is_routine": True,
                             "duration_minutes": free_dur,
                         })
 
     items.sort(key=lambda x: x["sort_m"])
     return items
+
+
+def is_current_activity(
+    item: dict[str, Any],
+    selected_date: date,
+    now_dt: datetime,
+) -> bool:
+    """Determine if a timeline item represents the currently active scheduled activity.
+
+    Conditions:
+    1. selected_date must match now_dt.date() (only highlighted when viewing today).
+    2. Only routine activities (meals, shower, custom) and pending scheduled tasks
+       (flexible activity, fixed activity, break) are eligible.
+    3. Completed and skipped tasks are never highlighted as current.
+    4. Instantaneous markers, transition buffers, unallocated time, and sleep blocks are never active.
+    5. Current minute must fall strictly within [start_m, end_m).
+    """
+    if selected_date != now_dt.date():
+        return False
+
+    itype = item.get("type", "")
+    status = item.get("status", "pending")
+
+    # Filter eligible item types
+    if itype in ("activity", "fixed", "break"):
+        if status in ("completed", "skipped"):
+            return False
+    elif itype in ("routine_personal", "routine_meal", "routine_custom"):
+        # Protected routine activities are eligible
+        pass
+    else:
+        # Markers, buffers, unallocated time, sleep blocks are not eligible
+        return False
+
+    start_m = item.get("start_m")
+    end_m = item.get("end_m")
+    if start_m is None or end_m is None or end_m <= start_m:
+        return False
+
+    cur_m = now_dt.hour * 60 + now_dt.minute
+    return start_m <= cur_m < end_m
 
 
 def compute_day_time_accounting(
