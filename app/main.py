@@ -175,6 +175,22 @@ def run_status_action(action, occurrence_id):
         st.rerun()
 
 
+def set_save_confirmation(section_key: str, message: str) -> None:
+    """Record a save confirmation message for a specific section in session state."""
+    st.session_state["save_confirmation"] = {
+        "section": section_key,
+        "message": message,
+    }
+
+
+def render_save_confirmation(section_key: str) -> None:
+    """Render the save confirmation immediately below the button if active for this section, then clear it."""
+    conf = st.session_state.get("save_confirmation")
+    if conf and conf.get("section") == section_key:
+        st.success(conf["message"])
+        del st.session_state["save_confirmation"]
+
+
 # ===========================================================================
 # PAGE 1: DAILY SCHEDULE
 # ===========================================================================
@@ -1373,9 +1389,6 @@ elif nav_selection == "⚙️ Planning Preferences":
     # -----------------------------------------------------------------------
     with tab1:
         st.subheader("Personal Profile")
-        if st.session_state.pop("profile_saved_msg", False):
-            st.success("✅ Saved! User profile updated successfully.")
-            st.toast("Saved! User profile updated successfully.", icon="✅")
 
         # Active Saved Profile Overview Card
         saved_roles_display = [VALID_ROLES.get(r, r) for r in current_profile.roles] if current_profile.roles else []
@@ -1432,10 +1445,12 @@ elif nav_selection == "⚙️ Planning Preferences":
                     timezone=p_tz.strip() or "UTC",
                 )
                 save_profile(updated_prof)
-                st.session_state["profile_saved_msg"] = True
+                set_save_confirmation("profile", "User profile saved successfully.")
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
+
+        render_save_confirmation("profile")
 
     # -----------------------------------------------------------------------
     # TAB 2: Daily Routine (Ex 02)
@@ -1471,9 +1486,6 @@ elif nav_selection == "⚙️ Planning Preferences":
 
     with tab2:
         st.subheader("Daily Routine & Rest")
-        if st.session_state.pop("routine_saved_msg", False):
-            st.success("✅ Saved! Daily routine updated successfully.")
-            st.toast("Saved! Daily routine updated successfully.", icon="✅")
 
         w_col, b_col = st.columns(2)
         cur_w = datetime.strptime(current_prefs.wake_up_time, "%H:%M").time()
@@ -1540,9 +1552,7 @@ elif nav_selection == "⚙️ Planning Preferences":
             add_custom_routine_dialog()
 
         st.divider()
-        c_save_btn, c_save_info = st.columns([1.5, 3])
-        with c_save_btn:
-            save_clicked = st.button("Save Daily Routine", type="primary", use_container_width=True)
+        save_clicked = st.button("Save Daily Routine", type="primary")
         if save_clicked:
             try:
                 new_p = PlanningPreferences(
@@ -1563,10 +1573,12 @@ elif nav_selection == "⚙️ Planning Preferences":
                 )
                 save_preferences(new_p)
                 st.session_state["pref_custom_routines"] = list(new_p.custom_routines)
-                st.session_state["routine_saved_msg"] = True
+                set_save_confirmation("daily_routine", "Daily routine saved successfully.")
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
+
+        render_save_confirmation("daily_routine")
 
     # -----------------------------------------------------------------------
     # TAB 3: Weekly Availability Windows (Ex 02)
@@ -1599,15 +1611,17 @@ elif nav_selection == "⚙️ Planning Preferences":
                     is_available=True,
                 )
                 save_availability_windows(windows + [new_win], replace_all=True)
-                st.success(f"Added availability window for {WEEKDAY_NAMES[aw_day]}.")
+                set_save_confirmation("weekly_availability", "Weekly availability saved successfully.")
                 st.rerun()
             except ValueError as e:
                 st.error(str(e))
 
         if c_reset.button("Clear all windows"):
             save_availability_windows([], replace_all=True)
-            st.success("Cleared all custom availability windows.")
+            set_save_confirmation("weekly_availability", "Weekly availability saved successfully.")
             st.rerun()
+
+        render_save_confirmation("weekly_availability")
 
     # -----------------------------------------------------------------------
     # TAB 4: Energy & Productivity Preferences (Ex 02)
@@ -1656,9 +1670,12 @@ elif nav_selection == "⚙️ Planning Preferences":
                     max_continuous_focus_duration=int(max_focus),
                 )
                 save_preferences(updated_prefs)
-                st.success("Productivity preferences saved successfully.")
+                set_save_confirmation("productivity", "Productivity preferences saved successfully.")
+                st.rerun()
             except ValueError as e:
                 st.error(str(e))
+
+        render_save_confirmation("productivity")
 
     # -----------------------------------------------------------------------
     # TAB 5: Personal Goals (Ex 03)
@@ -1679,20 +1696,22 @@ elif nav_selection == "⚙️ Planning Preferences":
                     if g.is_active:
                         if g_col1.button("Archive Goal", key=f"arch_goal_{g.id}"):
                             archive_goal(g.id)
-                            st.success(f"Archived goal: {g.title}")
+                            set_save_confirmation("goals", "Goal archived successfully.")
                             st.rerun()
                     else:
                         if g_col1.button("Reactivate Goal", key=f"react_goal_{g.id}"):
                             update_goal(g.id, {"is_active": True})
-                            st.success(f"Reactivated goal: {g.title}")
+                            set_save_confirmation("goals", "Goal reactivated successfully.")
                             st.rerun()
 
                     if g_col2.button("Delete Goal", key=f"del_goal_{g.id}", type="primary"):
                         delete_goal(g.id)
-                        st.success(f"Deleted goal: {g.title}")
+                        set_save_confirmation("goals", "Goal deleted successfully.")
                         st.rerun()
         else:
             st.info("No goals defined yet. Create your first goal below!")
+
+        render_save_confirmation("goals")
 
         st.markdown("#### Create a new goal")
         with st.form("create_goal_form", clear_on_submit=True):
@@ -1719,10 +1738,12 @@ elif nav_selection == "⚙️ Planning Preferences":
                         preferred_days=g_days,
                     )
                     create_goal(gc)
-                    st.success("Goal created successfully.")
+                    set_save_confirmation("goal_create", "Goal created successfully.")
                     st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
+
+        render_save_confirmation("goal_create")
 
     # -----------------------------------------------------------------------
     # TAB 6: Workload & Capacity Validation (Ex 06)
