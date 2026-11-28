@@ -1404,6 +1404,17 @@ elif nav_selection == "⚙️ Planning Preferences":
         )
         st.info(f"🛌 **Sleep duration**: {sleep_m // 60}h {sleep_m % 60}m  ·  ☀️ **Total waking time**: {waking_m // 60}h {waking_m % 60}m")
 
+        st.markdown("#### 🍽️ Meals")
+        l_col1, l_col2 = st.columns(2)
+        cur_lunch_t = datetime.strptime(current_prefs.lunch_start_time or "12:00", "%H:%M").time()
+        new_lunch_t = l_col1.time_input("Lunch start time", value=cur_lunch_t)
+        new_lunch_dur = l_col2.number_input("Lunch duration (minutes)", min_value=0, max_value=240, value=current_prefs.lunch_duration_minutes or 60, step=15)
+
+        d_col1, d_col2 = st.columns(2)
+        cur_dinner_t = datetime.strptime(current_prefs.dinner_start_time or "19:00", "%H:%M").time()
+        new_dinner_t = d_col1.time_input("Dinner start time", value=cur_dinner_t)
+        new_dinner_dur = d_col2.number_input("Dinner duration (minutes)", min_value=0, max_value=240, value=current_prefs.dinner_duration_minutes or 60, step=15)
+
         st.markdown("#### 🚿 Shower & Personal Care")
         st.caption("Reserve time for daily shower. Shower time is protected in your schedule and excluded from your working capacity.")
         sh_col1, sh_col2 = st.columns(2)
@@ -1430,17 +1441,6 @@ elif nav_selection == "⚙️ Planning Preferences":
         else:
             saved_shower_start = None
             saved_shower_dur = None
-
-        st.markdown("#### 🍽️ Meals")
-        l_col1, l_col2 = st.columns(2)
-        cur_lunch_t = datetime.strptime(current_prefs.lunch_start_time or "12:00", "%H:%M").time()
-        new_lunch_t = l_col1.time_input("Lunch start time", value=cur_lunch_t)
-        new_lunch_dur = l_col2.number_input("Lunch duration (minutes)", min_value=0, max_value=240, value=current_prefs.lunch_duration_minutes or 60, step=15)
-
-        d_col1, d_col2 = st.columns(2)
-        cur_dinner_t = datetime.strptime(current_prefs.dinner_start_time or "19:00", "%H:%M").time()
-        new_dinner_t = d_col1.time_input("Dinner start time", value=cur_dinner_t)
-        new_dinner_dur = d_col2.number_input("Dinner duration (minutes)", min_value=0, max_value=240, value=current_prefs.dinner_duration_minutes or 60, step=15)
 
         st.markdown("#### 📋 Custom Daily Routines")
         st.caption("Add personal routines (e.g. workout, meditation, dog walk). These time blocks will be reserved in your daily schedule and excluded from working capacity.")
