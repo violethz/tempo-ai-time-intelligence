@@ -259,7 +259,7 @@ def optimize_daily_schedule(
         # If no availability windows configured at all, default working window is bounded by waking hours
         window_blocked.extend(sleep_intervals)
 
-    # 1c. Configured Meal Breaks (Exercise 04)
+    # 1c. Configured Meal Breaks and Protected Routines (Exercise 04 + Shower & Custom Routines)
     meal_intervals: list[tuple[int, int]] = []
     if config.respect_meal_breaks:
         lunch_s = routine.get("lunch_start_time")
@@ -273,6 +273,19 @@ def optimize_daily_schedule(
         if dinner_s and dinner_d > 0:
             ds = _time_to_minutes(dinner_s)
             meal_intervals.append((ds, ds + dinner_d))
+
+        shower_s = routine.get("shower_start_time")
+        shower_d = routine.get("shower_duration_minutes") or 0
+        if shower_s and shower_d > 0:
+            ss = _time_to_minutes(shower_s)
+            meal_intervals.append((ss, ss + shower_d))
+
+        for cr in routine.get("custom_routines") or []:
+            cs = cr.get("start_time")
+            cd = cr.get("duration_minutes") or 0
+            if cs and cd > 0:
+                c_start_m = _time_to_minutes(cs)
+                meal_intervals.append((c_start_m, c_start_m + cd))
 
     # 1d. Fixed Appointments (Hard Constraint 1)
     fixed_intervals: list[tuple[int, int]] = []

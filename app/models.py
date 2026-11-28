@@ -121,10 +121,13 @@ class PlanningPreferences:
     bedtime: str = "23:00"
     max_productive_minutes_per_day: int = 480
     preferred_focus_periods: list[str] = field(default_factory=lambda: ["morning"])
+    shower_start_time: str | None = None
+    shower_duration_minutes: int | None = None
     lunch_start_time: str | None = "12:00"
     lunch_duration_minutes: int | None = 60
     dinner_start_time: str | None = "19:00"
     dinner_duration_minutes: int | None = 60
+    custom_routines: list[dict] = field(default_factory=list)
     min_break_duration: int = 15
     preferred_transition_buffer: int = 10
     max_continuous_focus_duration: int = 90

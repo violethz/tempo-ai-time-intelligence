@@ -205,6 +205,12 @@ def validate_preferences(prefs: PlanningPreferences) -> None:
         if p not in FOCUS_PERIODS:
             raise ValueError(f"Invalid focus period: {p}. Allowed: {sorted(FOCUS_PERIODS)}")
 
+    if prefs.shower_start_time is not None:
+        _validate_time_str(prefs.shower_start_time, "Shower start time")
+    if prefs.shower_duration_minutes is not None:
+        if type(prefs.shower_duration_minutes) is not int or prefs.shower_duration_minutes < 0:
+            raise ValueError("Shower duration must be a non-negative integer.")
+
     if prefs.lunch_start_time is not None:
         _validate_time_str(prefs.lunch_start_time, "Lunch start time")
     if prefs.lunch_duration_minutes is not None:
@@ -216,6 +222,19 @@ def validate_preferences(prefs: PlanningPreferences) -> None:
     if prefs.dinner_duration_minutes is not None:
         if type(prefs.dinner_duration_minutes) is not int or prefs.dinner_duration_minutes < 0:
             raise ValueError("Dinner duration must be a non-negative integer.")
+
+    if not isinstance(prefs.custom_routines, list):
+        raise ValueError("Custom routines must be a list.")
+    for r in prefs.custom_routines:
+        if not isinstance(r, dict):
+            raise ValueError("Each custom routine must be a dictionary.")
+        if not r.get("title") or not str(r["title"]).strip():
+            raise ValueError("Custom routine title cannot be empty.")
+        if "start_time" in r and r["start_time"] is not None:
+            _validate_time_str(r["start_time"], f"Custom routine '{r.get('title')}' start time")
+        dur = r.get("duration_minutes")
+        if dur is not None and (type(dur) is not int or dur < 0):
+            raise ValueError(f"Custom routine '{r.get('title')}' duration must be a non-negative integer.")
 
     if type(prefs.min_break_duration) is not int or prefs.min_break_duration < 0:
         raise ValueError("Minimum break duration must be a non-negative integer.")
@@ -239,10 +258,13 @@ def get_preferences(db_path=None) -> PlanningPreferences:
                 bedtime="23:00",
                 max_productive_minutes_per_day=480,
                 preferred_focus_periods=["morning"],
+                shower_start_time=None,
+                shower_duration_minutes=None,
                 lunch_start_time="12:00",
                 lunch_duration_minutes=60,
                 dinner_start_time="19:00",
                 dinner_duration_minutes=60,
+                custom_routines=[],
                 min_break_duration=15,
                 preferred_transition_buffer=10,
                 max_continuous_focus_duration=90,
@@ -254,22 +276,26 @@ def get_preferences(db_path=None) -> PlanningPreferences:
                     """
                     INSERT INTO planning_preferences (
                         id, wake_up_time, bedtime, max_productive_minutes_per_day,
-                        preferred_focus_periods, lunch_start_time, lunch_duration_minutes,
-                        dinner_start_time, dinner_duration_minutes, min_break_duration,
-                        preferred_transition_buffer, max_continuous_focus_duration,
-                        created_at, updated_at
+                        preferred_focus_periods, shower_start_time, shower_duration_minutes,
+                        lunch_start_time, lunch_duration_minutes,
+                        dinner_start_time, dinner_duration_minutes, custom_routines,
+                        min_break_duration, preferred_transition_buffer,
+                        max_continuous_focus_duration, created_at, updated_at
                     )
-                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         default_prefs.wake_up_time,
                         default_prefs.bedtime,
                         default_prefs.max_productive_minutes_per_day,
                         json.dumps(default_prefs.preferred_focus_periods),
+                        default_prefs.shower_start_time,
+                        default_prefs.shower_duration_minutes,
                         default_prefs.lunch_start_time,
                         default_prefs.lunch_duration_minutes,
                         default_prefs.dinner_start_time,
                         default_prefs.dinner_duration_minutes,
+                        json.dumps(default_prefs.custom_routines),
                         default_prefs.min_break_duration,
                         default_prefs.preferred_transition_buffer,
                         default_prefs.max_continuous_focus_duration,
@@ -279,16 +305,29 @@ def get_preferences(db_path=None) -> PlanningPreferences:
                 )
             return default_prefs
 
+        row_keys = row.keys()
         periods = json.loads(row["preferred_focus_periods"]) if row["preferred_focus_periods"] else []
+        custom_routines = []
+        if "custom_routines" in row_keys and row["custom_routines"]:
+            try:
+                custom_routines = json.loads(row["custom_routines"])
+            except Exception:
+                custom_routines = []
+        shower_s = row["shower_start_time"] if "shower_start_time" in row_keys else None
+        shower_d = row["shower_duration_minutes"] if "shower_duration_minutes" in row_keys else None
+
         return PlanningPreferences(
             wake_up_time=row["wake_up_time"],
             bedtime=row["bedtime"],
             max_productive_minutes_per_day=row["max_productive_minutes_per_day"],
             preferred_focus_periods=periods,
+            shower_start_time=shower_s,
+            shower_duration_minutes=shower_d,
             lunch_start_time=row["lunch_start_time"],
             lunch_duration_minutes=row["lunch_duration_minutes"],
             dinner_start_time=row["dinner_start_time"],
             dinner_duration_minutes=row["dinner_duration_minutes"],
+            custom_routines=custom_routines,
             min_break_duration=row["min_break_duration"],
             preferred_transition_buffer=row["preferred_transition_buffer"],
             max_continuous_focus_duration=row["max_continuous_focus_duration"],
@@ -310,21 +349,25 @@ def save_preferences(prefs: PlanningPreferences, db_path=None) -> PlanningPrefer
                 """
                 INSERT INTO planning_preferences (
                     id, wake_up_time, bedtime, max_productive_minutes_per_day,
-                    preferred_focus_periods, lunch_start_time, lunch_duration_minutes,
-                    dinner_start_time, dinner_duration_minutes, min_break_duration,
-                    preferred_transition_buffer, max_continuous_focus_duration,
-                    created_at, updated_at
+                    preferred_focus_periods, shower_start_time, shower_duration_minutes,
+                    lunch_start_time, lunch_duration_minutes,
+                    dinner_start_time, dinner_duration_minutes, custom_routines,
+                    min_break_duration, preferred_transition_buffer,
+                    max_continuous_focus_duration, created_at, updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     wake_up_time = excluded.wake_up_time,
                     bedtime = excluded.bedtime,
                     max_productive_minutes_per_day = excluded.max_productive_minutes_per_day,
                     preferred_focus_periods = excluded.preferred_focus_periods,
+                    shower_start_time = excluded.shower_start_time,
+                    shower_duration_minutes = excluded.shower_duration_minutes,
                     lunch_start_time = excluded.lunch_start_time,
                     lunch_duration_minutes = excluded.lunch_duration_minutes,
                     dinner_start_time = excluded.dinner_start_time,
                     dinner_duration_minutes = excluded.dinner_duration_minutes,
+                    custom_routines = excluded.custom_routines,
                     min_break_duration = excluded.min_break_duration,
                     preferred_transition_buffer = excluded.preferred_transition_buffer,
                     max_continuous_focus_duration = excluded.max_continuous_focus_duration,
@@ -335,10 +378,13 @@ def save_preferences(prefs: PlanningPreferences, db_path=None) -> PlanningPrefer
                     prefs.bedtime,
                     prefs.max_productive_minutes_per_day,
                     json.dumps(prefs.preferred_focus_periods),
+                    prefs.shower_start_time,
+                    prefs.shower_duration_minutes,
                     prefs.lunch_start_time,
                     prefs.lunch_duration_minutes,
                     prefs.dinner_start_time,
                     prefs.dinner_duration_minutes,
+                    json.dumps(prefs.custom_routines or []),
                     prefs.min_break_duration,
                     prefs.preferred_transition_buffer,
                     prefs.max_continuous_focus_duration,

@@ -52,7 +52,24 @@ def get_routine_and_preference_intervals(
             "is_fixed": True,
         })
 
-    # 2. Lunch break
+    # 2. Shower routine
+    if prefs.shower_start_time and prefs.shower_duration_minutes and prefs.shower_duration_minutes > 0:
+        ss_m = _time_to_minutes(prefs.shower_start_time)
+        se_m = min(1440, ss_m + prefs.shower_duration_minutes)
+        routine_blocks.append({
+            "type": "routine_personal",
+            "title": f"🚿 Shower ({prefs.shower_duration_minutes}m)",
+            "start_time": prefs.shower_start_time,
+            "end_time": _minutes_to_time(se_m),
+            "start_m": ss_m,
+            "end_m": se_m,
+            "duration_minutes": prefs.shower_duration_minutes,
+            "badge": "Protected Routine",
+            "is_routine": True,
+            "is_fixed": True,
+        })
+
+    # 3. Lunch break
     if prefs.lunch_start_time and prefs.lunch_duration_minutes > 0:
         ls_m = _time_to_minutes(prefs.lunch_start_time)
         le_m = min(1440, ls_m + prefs.lunch_duration_minutes)
@@ -69,7 +86,7 @@ def get_routine_and_preference_intervals(
             "is_fixed": True,
         })
 
-    # 3. Dinner break
+    # 4. Dinner break
     if prefs.dinner_start_time and prefs.dinner_duration_minutes > 0:
         ds_m = _time_to_minutes(prefs.dinner_start_time)
         de_m = min(1440, ds_m + prefs.dinner_duration_minutes)
@@ -85,6 +102,28 @@ def get_routine_and_preference_intervals(
             "is_routine": True,
             "is_fixed": True,
         })
+
+    # 5. Custom daily routines
+    for cr in (prefs.custom_routines or []):
+        c_start = cr.get("start_time")
+        c_dur = cr.get("duration_minutes") or 0
+        if c_start and c_dur > 0:
+            cs_m = _time_to_minutes(c_start)
+            ce_m = min(1440, cs_m + c_dur)
+            icon = cr.get("icon", "✨")
+            title = cr.get("title", "Routine")
+            routine_blocks.append({
+                "type": "routine_custom",
+                "title": f"{icon} {title} ({c_dur}m)",
+                "start_time": c_start,
+                "end_time": _minutes_to_time(ce_m),
+                "start_m": cs_m,
+                "end_m": ce_m,
+                "duration_minutes": c_dur,
+                "badge": "Protected Routine",
+                "is_routine": True,
+                "is_fixed": True,
+            })
 
     # 4. Post-bedtime sleep block: bedtime -> 24:00
     if sleep_m < 1440:
@@ -444,7 +483,25 @@ def get_daily_schedule_view_items(
         "is_routine": True,
     })
 
-    # 2. Lunch break
+    # 2. Shower routine
+    shower_start = prefs.shower_start_time
+    shower_dur = prefs.shower_duration_minutes or 0
+    shower_s_m = _time_to_minutes(shower_start) if shower_start else -1
+    shower_e_m = shower_s_m + shower_dur if shower_start and shower_dur > 0 else -1
+
+    if shower_start and shower_dur > 0:
+        items.append({
+            "type": "routine_personal",
+            "time_str": f"{shower_start}–{_minutes_to_time(shower_e_m)}",
+            "title": "🚿 Shower",
+            "subtitle": "From Planning Preferences",
+            "bar_color": "#64748b",
+            "sort_m": shower_s_m,
+            "duration_minutes": shower_dur,
+            "is_routine": True,
+        })
+
+    # 3. Lunch break
     lunch_start = prefs.lunch_start_time
     lunch_dur = prefs.lunch_duration_minutes or 0
     lunch_s_m = _time_to_minutes(lunch_start) if lunch_start else -1
@@ -462,7 +519,7 @@ def get_daily_schedule_view_items(
             "is_routine": True,
         })
 
-    # 3. Dinner break
+    # 4. Dinner break
     dinner_start = prefs.dinner_start_time
     dinner_dur = prefs.dinner_duration_minutes or 0
     dinner_s_m = _time_to_minutes(dinner_start) if dinner_start else -1
@@ -479,6 +536,28 @@ def get_daily_schedule_view_items(
             "duration_minutes": dinner_dur,
             "is_routine": True,
         })
+
+    # 5. Custom daily routines
+    custom_routine_intervals = []
+    for cr in (prefs.custom_routines or []):
+        c_start = cr.get("start_time")
+        c_dur = cr.get("duration_minutes") or 0
+        if c_start and c_dur > 0:
+            cs_m = _time_to_minutes(c_start)
+            ce_m = cs_m + c_dur
+            custom_routine_intervals.append((cs_m, ce_m))
+            icon = cr.get("icon", "✨")
+            title = cr.get("title", "Routine")
+            items.append({
+                "type": "routine_custom",
+                "time_str": f"{c_start}–{_minutes_to_time(ce_m)}",
+                "title": f"{icon} {title}",
+                "subtitle": "From Planning Preferences",
+                "bar_color": "#64748b",
+                "sort_m": cs_m,
+                "duration_minutes": c_dur,
+                "is_routine": True,
+            })
 
     # 4. Bedtime marker
     items.append({
@@ -581,10 +660,12 @@ def get_daily_schedule_view_items(
             gap_dur = gap_e - gap_s
 
             if gap_dur >= 5:
-                # Check if gap already overlaps lunch or dinner
+                # Check if gap already overlaps lunch, dinner, shower, or custom routines
                 is_lunch_gap = (lunch_s_m != -1 and abs(gap_s - lunch_s_m) <= 5 and abs(gap_e - lunch_e_m) <= 5)
                 is_dinner_gap = (dinner_s_m != -1 and abs(gap_s - dinner_s_m) <= 5 and abs(gap_e - dinner_e_m) <= 5)
-                if not is_lunch_gap and not is_dinner_gap:
+                is_shower_gap = (shower_s_m != -1 and abs(gap_s - shower_s_m) <= 5 and abs(gap_e - shower_e_m) <= 5)
+                is_custom_gap = any(abs(gap_s - cs) <= 5 and abs(gap_e - ce) <= 5 for cs, ce in custom_routine_intervals)
+                if not is_lunch_gap and not is_dinner_gap and not is_shower_gap and not is_custom_gap:
                     buffer_pref = prefs.preferred_transition_buffer or 0
                     if buffer_pref > 0 and gap_dur <= buffer_pref:
                         # Full gap is transition buffer
@@ -683,6 +764,29 @@ def compute_day_time_accounting(
 
     merged_meals = _merge_intervals(meal_intervals)
     meal_minutes = sum(e - s for s, e in merged_meals)
+
+    # Shower intervals
+    shower_intervals: list[tuple[int, int]] = []
+    if prefs.shower_start_time and prefs.shower_duration_minutes:
+        ss = _time_to_minutes(prefs.shower_start_time)
+        se = min(1440, ss + prefs.shower_duration_minutes)
+        if wake_m <= ss < bed_m:
+            shower_intervals.append((max(wake_m, ss), min(bed_m, se)))
+    merged_shower = _merge_intervals(shower_intervals)
+    shower_minutes = sum(e - s for s, e in merged_shower)
+
+    # Custom routine intervals
+    custom_routine_intervals: list[tuple[int, int]] = []
+    for cr in (prefs.custom_routines or []):
+        if cr.get("start_time") and cr.get("duration_minutes"):
+            cs = _time_to_minutes(cr["start_time"])
+            ce = min(1440, cs + int(cr["duration_minutes"]))
+            if wake_m <= cs < bed_m:
+                custom_routine_intervals.append((max(wake_m, cs), min(bed_m, ce)))
+    merged_custom_routines = _merge_intervals(custom_routine_intervals)
+    custom_routine_minutes = sum(e - s for s, e in merged_custom_routines)
+
+    routine_minutes = meal_minutes + shower_minutes + custom_routine_minutes
 
     # 3. Scheduled task occurrences
     fixed_intervals: list[tuple[int, int]] = []
@@ -802,6 +906,8 @@ def compute_day_time_accounting(
     occupied_so_far = (
         sleep_minutes
         + meal_minutes
+        + shower_minutes
+        + custom_routine_minutes
         + fixed_minutes
         + flexible_minutes
         + break_minutes
@@ -824,7 +930,15 @@ def compute_day_time_accounting(
             remaining_waking_total = max(0, bed_m - effective_start)
             # Subtract remaining scheduled items from now until bed_m
             occupied_remaining = 0
-            for s, e in merged_meals + merged_fixed + merged_flex + merged_breaks + merged_buffers:
+            for s, e in (
+                merged_meals
+                + merged_shower
+                + merged_custom_routines
+                + merged_fixed
+                + merged_flex
+                + merged_breaks
+                + merged_buffers
+            ):
                 if e > effective_start and s < bed_m:
                     occupied_remaining += (min(bed_m, e) - max(effective_start, s))
             remaining_available_capacity = max(0, remaining_waking_total - occupied_remaining)
@@ -843,6 +957,9 @@ def compute_day_time_accounting(
         "sleep_minutes": sleep_minutes,
         "waking_minutes": waking_minutes,
         "meal_minutes": meal_minutes,
+        "shower_minutes": shower_minutes,
+        "custom_routine_minutes": custom_routine_minutes,
+        "routine_minutes": routine_minutes,
         "scheduled_fixed_minutes": fixed_minutes,
         "scheduled_flexible_minutes": flexible_minutes,
         "planned_break_minutes": break_minutes,

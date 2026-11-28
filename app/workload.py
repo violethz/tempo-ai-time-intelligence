@@ -63,19 +63,26 @@ def get_available_planning_minutes(target_date: date, db_path=None) -> int:
         window_minutes = sum(e - s for s, e in merged)
         return min(window_minutes, prefs.max_productive_minutes_per_day, waking_minutes)
 
-    # When no specific availability windows are defined, deduct routine meal breaks
+    # When no specific availability windows are defined, deduct routine breaks (meals, shower, custom routines)
     # from waking minutes before capping by max_productive_minutes_per_day.
-    meal_intervals = []
+    routine_intervals = []
     if prefs.lunch_start_time and prefs.lunch_duration_minutes:
         s = _time_to_minutes(prefs.lunch_start_time)
-        meal_intervals.append((s, s + prefs.lunch_duration_minutes))
+        routine_intervals.append((s, s + prefs.lunch_duration_minutes))
     if prefs.dinner_start_time and prefs.dinner_duration_minutes:
         s = _time_to_minutes(prefs.dinner_start_time)
-        meal_intervals.append((s, s + prefs.dinner_duration_minutes))
+        routine_intervals.append((s, s + prefs.dinner_duration_minutes))
+    if prefs.shower_start_time and prefs.shower_duration_minutes:
+        s = _time_to_minutes(prefs.shower_start_time)
+        routine_intervals.append((s, s + prefs.shower_duration_minutes))
+    for cr in (prefs.custom_routines or []):
+        if cr.get("start_time") and cr.get("duration_minutes"):
+            s = _time_to_minutes(cr["start_time"])
+            routine_intervals.append((s, s + int(cr["duration_minutes"])))
 
-    merged_meals = _merge_intervals(meal_intervals)
-    meal_minutes = sum(e - s for s, e in merged_meals)
-    net_waking_minutes = max(0, waking_minutes - meal_minutes)
+    merged_routines = _merge_intervals(routine_intervals)
+    routine_minutes = sum(e - s for s, e in merged_routines)
+    net_waking_minutes = max(0, waking_minutes - routine_minutes)
 
     return min(net_waking_minutes, prefs.max_productive_minutes_per_day)
 
@@ -370,10 +377,13 @@ def build_planning_context(target_date: date, db_path=None) -> PlanningContext:
             "bedtime": prefs.bedtime,
             "sleep_minutes": sleep_min,
             "total_waking_minutes": waking_min,
+            "shower_start_time": prefs.shower_start_time,
+            "shower_duration_minutes": prefs.shower_duration_minutes,
             "lunch_start_time": prefs.lunch_start_time,
             "lunch_duration_minutes": prefs.lunch_duration_minutes,
             "dinner_start_time": prefs.dinner_start_time,
             "dinner_duration_minutes": prefs.dinner_duration_minutes,
+            "custom_routines": prefs.custom_routines or [],
         },
         weekly_availability=[asdict(w) for w in windows],
         productivity_preferences={

@@ -1095,7 +1095,8 @@ if nav_selection == "📅 Daily Schedule":
             ac1, ac2, ac3, ac4 = st.columns(4)
             ac1.metric("Waking Window", f"{prefs.wake_up_time or '07:00'} – {prefs.bedtime or '23:00'}", f"{accounting['waking_minutes']} min")
             ac2.metric("Sleep / Rest", f"{accounting['sleep_minutes']} min", f"{accounting['sleep_minutes']/60:.1f}h")
-            ac3.metric("Meal Blocks", f"{accounting['meal_minutes']} min", f"{accounting['meal_minutes']/60:.1f}h")
+            routine_total = accounting.get("routine_minutes", accounting["meal_minutes"])
+            ac3.metric("Routines & Meals", f"{routine_total} min", f"{routine_total/60:.1f}h")
             ac4.metric("Transition Buffers", f"{accounting['transition_buffer_minutes']} min")
 
             ac5, ac6, ac7, ac8 = st.columns(4)
@@ -1106,7 +1107,7 @@ if nav_selection == "📅 Daily Schedule":
 
             st.markdown(f"""
             <div style="font-size: 0.82rem; color: #9ca3af; margin: 4px 0 12px 0;">
-                ✓ 24-Hour Balance Check: Sleep ({accounting['sleep_minutes']}m) + Meals ({accounting['meal_minutes']}m) + Fixed ({accounting['scheduled_fixed_minutes']}m) + Flexible ({accounting['scheduled_flexible_minutes']}m) + Breaks ({accounting['planned_break_minutes']}m) + Buffers ({accounting['transition_buffer_minutes']}m) + Unavailable ({accounting['unavailable_waking_minutes']}m) + Unallocated ({accounting['unallocated_minutes']}m) = <b>{accounting['accounting_sum']} / 1,440 min (100%)</b>
+                ✓ 24-Hour Balance Check: Sleep ({accounting['sleep_minutes']}m) + Routines/Meals ({routine_total}m) + Fixed ({accounting['scheduled_fixed_minutes']}m) + Flexible ({accounting['scheduled_flexible_minutes']}m) + Breaks ({accounting['planned_break_minutes']}m) + Buffers ({accounting['transition_buffer_minutes']}m) + Unavailable ({accounting['unavailable_waking_minutes']}m) + Unallocated ({accounting['unallocated_minutes']}m) = <b>{accounting['accounting_sum']} / 1,440 min (100%)</b>
             </div>
             """, unsafe_allow_html=True)
 
@@ -1359,6 +1360,35 @@ elif nav_selection == "⚙️ Planning Preferences":
     # -----------------------------------------------------------------------
     # TAB 2: Daily Routine (Ex 02)
     # -----------------------------------------------------------------------
+    @st.dialog("➕ Add Daily Routine")
+    def add_custom_routine_dialog():
+        st.caption("Define a new daily routine to reserve in your schedule.")
+        r_title = st.text_input("Routine Name *", placeholder="e.g. Morning Meditation, Gym, Walk Dog, Skincare", key="cr_title")
+        c_time, c_dur = st.columns(2)
+        r_start = c_time.time_input("Start Time", value=time(8, 0), key="cr_start")
+        r_dur = c_dur.number_input("Duration (minutes)", min_value=5, max_value=360, value=30, step=5, key="cr_dur")
+        r_icon = st.selectbox("Icon", ["✨", "🧘", "🏃", "☕", "🐕", "📖", "🍳", "🪴", "💊", "🎯", "🚶", "💪", "🚲", "🎨"], key="cr_icon")
+
+        c_save, c_cancel = st.columns(2)
+        if c_save.button("Add Routine", type="primary", use_container_width=True):
+            if not r_title.strip():
+                st.error("Routine name cannot be empty.")
+            else:
+                import uuid
+                new_item = {
+                    "id": str(uuid.uuid4())[:8],
+                    "title": r_title.strip(),
+                    "start_time": r_start.strftime("%H:%M"),
+                    "duration_minutes": int(r_dur),
+                    "icon": r_icon,
+                }
+                cur_list = list(st.session_state.get("pref_custom_routines", []))
+                cur_list.append(new_item)
+                st.session_state["pref_custom_routines"] = cur_list
+                st.rerun()
+        if c_cancel.button("Cancel", use_container_width=True):
+            st.rerun()
+
     with tab2:
         st.subheader("Daily Routine & Rest")
 
@@ -1374,7 +1404,34 @@ elif nav_selection == "⚙️ Planning Preferences":
         )
         st.info(f"🛌 **Sleep duration**: {sleep_m // 60}h {sleep_m % 60}m  ·  ☀️ **Total waking time**: {waking_m // 60}h {waking_m % 60}m")
 
-        st.markdown("#### Meals")
+        st.markdown("#### 🚿 Shower & Personal Care")
+        st.caption("Reserve time for daily shower. Shower time is protected in your schedule and excluded from your working capacity.")
+        sh_col1, sh_col2 = st.columns(2)
+        cur_shower_t = datetime.strptime(current_prefs.shower_start_time or "07:30", "%H:%M").time()
+        has_shower = current_prefs.shower_start_time is not None and (current_prefs.shower_duration_minutes or 0) > 0
+        enable_shower = sh_col1.checkbox(
+            "Schedule daily shower routine",
+            value=has_shower,
+            help="When enabled, shower time is reserved and excluded from available planning capacity.",
+            key="enable_shower_check",
+        )
+        if enable_shower:
+            new_shower_t = sh_col1.time_input("Shower start time", value=cur_shower_t, key="new_shower_time")
+            new_shower_dur = sh_col2.number_input(
+                "Shower duration (minutes)",
+                min_value=5,
+                max_value=180,
+                value=current_prefs.shower_duration_minutes if (current_prefs.shower_duration_minutes and current_prefs.shower_duration_minutes > 0) else 30,
+                step=5,
+                key="new_shower_duration",
+            )
+            saved_shower_start = new_shower_t.strftime("%H:%M")
+            saved_shower_dur = int(new_shower_dur)
+        else:
+            saved_shower_start = None
+            saved_shower_dur = None
+
+        st.markdown("#### 🍽️ Meals")
         l_col1, l_col2 = st.columns(2)
         cur_lunch_t = datetime.strptime(current_prefs.lunch_start_time or "12:00", "%H:%M").time()
         new_lunch_t = l_col1.time_input("Lunch start time", value=cur_lunch_t)
@@ -1385,6 +1442,32 @@ elif nav_selection == "⚙️ Planning Preferences":
         new_dinner_t = d_col1.time_input("Dinner start time", value=cur_dinner_t)
         new_dinner_dur = d_col2.number_input("Dinner duration (minutes)", min_value=0, max_value=240, value=current_prefs.dinner_duration_minutes or 60, step=15)
 
+        st.markdown("#### 📋 Custom Daily Routines")
+        st.caption("Add personal routines (e.g. workout, meditation, dog walk). These time blocks will be reserved in your daily schedule and excluded from working capacity.")
+
+        if "pref_custom_routines" not in st.session_state:
+            st.session_state["pref_custom_routines"] = list(current_prefs.custom_routines or [])
+
+        custom_routines = st.session_state["pref_custom_routines"]
+        if custom_routines:
+            for idx, r in enumerate(custom_routines):
+                c_box = st.container(border=True)
+                r_c1, r_c2, r_c3, r_c4 = c_box.columns([1, 4, 3, 1])
+                r_c1.markdown(f"### {r.get('icon', '✨')}")
+                r_c2.markdown(f"**{r['title']}**")
+                s_m = _time_to_minutes(r['start_time'])
+                e_m = s_m + int(r['duration_minutes'])
+                r_c3.markdown(f"⏰ `{r['start_time']} – {_minutes_to_time(e_m)}` ({r['duration_minutes']} min)")
+                if r_c4.button("🗑️", key=f"del_cr_{idx}_{r.get('id', idx)}", help="Remove routine"):
+                    st.session_state["pref_custom_routines"].pop(idx)
+                    st.rerun()
+        else:
+            st.info("No custom daily routines configured yet. Click **[+] Add Daily Routine** below to add one.")
+
+        if st.button("➕ Add Daily Routine", icon=":material/add:", help="Add a custom daily routine"):
+            add_custom_routine_dialog()
+
+        st.divider()
         if st.button("Save Daily Routine", type="primary"):
             try:
                 new_p = PlanningPreferences(
@@ -1392,16 +1475,21 @@ elif nav_selection == "⚙️ Planning Preferences":
                     bedtime=new_bed.strftime("%H:%M"),
                     max_productive_minutes_per_day=current_prefs.max_productive_minutes_per_day,
                     preferred_focus_periods=current_prefs.preferred_focus_periods,
+                    shower_start_time=saved_shower_start,
+                    shower_duration_minutes=saved_shower_dur,
                     lunch_start_time=new_lunch_t.strftime("%H:%M"),
                     lunch_duration_minutes=int(new_lunch_dur),
                     dinner_start_time=new_dinner_t.strftime("%H:%M"),
                     dinner_duration_minutes=int(new_dinner_dur),
+                    custom_routines=st.session_state.get("pref_custom_routines", []),
                     min_break_duration=current_prefs.min_break_duration,
                     preferred_transition_buffer=current_prefs.preferred_transition_buffer,
                     max_continuous_focus_duration=current_prefs.max_continuous_focus_duration,
                 )
                 save_preferences(new_p)
+                st.session_state["pref_custom_routines"] = list(new_p.custom_routines)
                 st.success("Daily routine saved successfully.")
+                st.rerun()
             except ValueError as e:
                 st.error(str(e))
 
@@ -1481,10 +1569,13 @@ elif nav_selection == "⚙️ Planning Preferences":
                     bedtime=current_prefs.bedtime,
                     max_productive_minutes_per_day=int(max_prod),
                     preferred_focus_periods=focus_periods,
+                    shower_start_time=current_prefs.shower_start_time,
+                    shower_duration_minutes=current_prefs.shower_duration_minutes,
                     lunch_start_time=current_prefs.lunch_start_time,
                     lunch_duration_minutes=current_prefs.lunch_duration_minutes,
                     dinner_start_time=current_prefs.dinner_start_time,
                     dinner_duration_minutes=current_prefs.dinner_duration_minutes,
+                    custom_routines=current_prefs.custom_routines or [],
                     min_break_duration=int(min_break),
                     preferred_transition_buffer=int(buffer_min),
                     max_continuous_focus_duration=int(max_focus),

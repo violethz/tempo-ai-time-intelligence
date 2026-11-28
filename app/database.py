@@ -88,10 +88,13 @@ CREATE TABLE IF NOT EXISTS planning_preferences (
     bedtime                        TEXT    NOT NULL DEFAULT '23:00',
     max_productive_minutes_per_day INTEGER NOT NULL DEFAULT 480 CHECK (max_productive_minutes_per_day > 0),
     preferred_focus_periods        TEXT    NOT NULL DEFAULT '["morning"]', -- JSON list
+    shower_start_time              TEXT    DEFAULT NULL,
+    shower_duration_minutes        INTEGER DEFAULT NULL CHECK (shower_duration_minutes IS NULL OR shower_duration_minutes >= 0),
     lunch_start_time               TEXT    DEFAULT '12:00',
     lunch_duration_minutes         INTEGER DEFAULT 60 CHECK (lunch_duration_minutes IS NULL OR lunch_duration_minutes >= 0),
     dinner_start_time              TEXT    DEFAULT '19:00',
     dinner_duration_minutes        INTEGER DEFAULT 60 CHECK (dinner_duration_minutes IS NULL OR dinner_duration_minutes >= 0),
+    custom_routines                TEXT    NOT NULL DEFAULT '[]', -- JSON list of custom daily routines
     min_break_duration             INTEGER NOT NULL DEFAULT 15 CHECK (min_break_duration >= 0),
     preferred_transition_buffer    INTEGER NOT NULL DEFAULT 10 CHECK (preferred_transition_buffer >= 0),
     max_continuous_focus_duration  INTEGER NOT NULL DEFAULT 90 CHECK (max_continuous_focus_duration > 0),
@@ -203,6 +206,16 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE task_occurrences ADD COLUMN earliest_start_time TEXT")
     if "latest_end_time" not in occ_columns:
         conn.execute("ALTER TABLE task_occurrences ADD COLUMN latest_end_time TEXT")
+
+    # Planning preferences migrations
+    cursor_pref = conn.execute("PRAGMA table_info(planning_preferences)")
+    pref_columns = {row["name"] for row in cursor_pref.fetchall()}
+    if "shower_start_time" not in pref_columns:
+        conn.execute("ALTER TABLE planning_preferences ADD COLUMN shower_start_time TEXT DEFAULT NULL")
+    if "shower_duration_minutes" not in pref_columns:
+        conn.execute("ALTER TABLE planning_preferences ADD COLUMN shower_duration_minutes INTEGER DEFAULT NULL")
+    if "custom_routines" not in pref_columns:
+        conn.execute("ALTER TABLE planning_preferences ADD COLUMN custom_routines TEXT NOT NULL DEFAULT '[]'")
 
 
 def initialize_database(db_path=None):
