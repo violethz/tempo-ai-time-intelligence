@@ -140,6 +140,19 @@ def format_time_range(start, end):
     return start_str
 
 
+def format_hm(minutes: int) -> str:
+    """Format minutes into compact 'Xh Ym', 'Xh', or 'Ym' string."""
+    if minutes <= 0:
+        return "0m"
+    h = minutes // 60
+    m = minutes % 60
+    if h > 0 and m > 0:
+        return f"{h}h {m}m"
+    elif h > 0:
+        return f"{h}h"
+    return f"{m}m"
+
+
 def get_field(row, key, default=None):
     """Read an optional field from an occurrence row, tolerating its absence."""
     try:
@@ -163,57 +176,146 @@ def run_status_action(action, occurrence_id):
 # PAGE 1: DAILY SCHEDULE
 # ===========================================================================
 if nav_selection == "📅 Daily Schedule":
-    st.write(f"Today's date: {date.today()}")
+    # 1. Flash notifications
+    if st.session_state.pop("task_updated", False):
+        st.success("Task updated successfully.")
+    if st.session_state.pop("task_deleted", False):
+        st.success("Task permanently deleted.")
+    if st.session_state.pop("task_archived", False):
+        st.success("Task archived successfully.")
+    if st.session_state.pop("occurrence_rescheduled", False):
+        st.success("Occurrence rescheduled successfully.")
+    if "task_completed_msg" in st.session_state:
+        st.success(st.session_state.pop("task_completed_msg"))
+    if "history_updated_msg" in st.session_state:
+        st.success(st.session_state.pop("history_updated_msg"))
+    if "unplanned_logged_msg" in st.session_state:
+        st.success(st.session_state.pop("unplanned_logged_msg"))
 
-    selected_date = st.sidebar.date_input("Select a date", value=date.today())
+    # 2. Date selection & Preferences
+    prefs = get_preferences()
+    selected_date = st.sidebar.date_input("Select a date", value=date.today(), key="sidebar_selected_date")
 
     generate_occurrences(selected_date, selected_date)
     occurrences = [dict(o) for o in get_occurrences(selected_date)]
 
-    total_tasks = len(occurrences)
-    completed_tasks = sum(1 for o in occurrences if o["status"] == "completed")
-    progress = (completed_tasks / total_tasks * 100) if total_tasks else 0
-
-    st.subheader(f"Schedule for {selected_date:%A, %B %d, %Y}")
-
-    # Daily planning metrics (Ex05)
+    # Preserve backend analytics calculations (Requirement 3)
     metrics = compute_daily_metrics(selected_date)
+    timeline_data = compute_integrated_daily_timeline(selected_date, occurrences, prefs=prefs)
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Total tasks", metrics.total_tasks)
-    col2.metric("Completed", metrics.completed_tasks)
-    col3.metric("Progress", f"{metrics.completion_pct:.0f}%")
-    col4.metric("Remaining", f"{metrics.remaining_planned_minutes} min")
+    # 3. Date header & compact waking window (Requirement 4 & 6)
+    wake_str = prefs.wake_up_time or "08:00"
+    bed_str = prefs.bedtime or "22:00"
+    col_d_left, col_d_right = st.columns([5, 1.2])
+    with col_d_left:
+        st.markdown(f"<h3 style='margin: 0; font-weight: 700; font-size: 1.5rem;'>{selected_date:%A, %B %d, %Y}</h3>", unsafe_allow_html=True)
+        st.caption(f"☼ {wake_str} — {bed_str} · Waking hours")
+    with col_d_right:
+        top_cal = st.date_input("Date picker", value=selected_date, label_visibility="collapsed", key="ds_top_cal_widget")
+        if top_cal != selected_date:
+            st.session_state["sidebar_selected_date"] = top_cal
+            st.rerun()
 
-    col5, col6, col7 = st.columns(3)
-    col5.metric("Planned time", f"{metrics.total_planned_minutes} min")
-    col6.metric("Conflicts", metrics.conflict_count)
-    col7.metric("Unscheduled", metrics.unscheduled_count)
+    # 4. Task progress bar (Green - Requirement 1 & 9)
+    total_tasks = len(occurrences)
+    completed_tasks = sum(1 for o in occurrences if o.get("status") == "completed")
+    if total_tasks > 0:
+        task_pct = (completed_tasks / total_tasks) * 100
+        task_progress_text = f"{completed_tasks} of {total_tasks} completed ({task_pct:.0f}%)"
+    else:
+        task_pct = 0.0
+        task_progress_text = "0 of 0 completed (0%)"
 
-    # Conflict banner (Ex04)
+    st.html(f"""
+    <div style="margin-top: 14px; margin-bottom: 12px;">
+        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;">
+            <span style="font-weight: 600; font-size: 0.95rem;">Task progress</span>
+            <span style="font-size: 0.85rem; color: #9ca3af; font-variant-numeric: tabular-nums;">{task_progress_text}</span>
+        </div>
+        <div style="width: 100%; height: 7px; background-color: rgba(150, 150, 150, 0.2); border-radius: 4px; overflow: hidden;">
+            <div style="width: {min(100.0, max(0.0, task_pct))}%; height: 100%; background-color: #10b981; border-radius: 4px; transition: width 0.3s ease;"></div>
+        </div>
+    </div>
+    """)
+
+    # 5. Planned productive time bar (Blue - Requirement 2 & 9)
+    scheduled_productive = timeline_data["metrics"].get("scheduled_productive_minutes", 0)
+    daily_limit = prefs.max_productive_minutes_per_day or 480
+    if daily_limit > 0:
+        prod_pct = (scheduled_productive / daily_limit) * 100
+    else:
+        prod_pct = 0.0
+
+    prod_text = f"{format_hm(scheduled_productive)} / {format_hm(daily_limit)} ({prod_pct:.0f}%)"
+    rem_budget = daily_limit - scheduled_productive
+    if rem_budget > 0:
+        if rem_budget < 60:
+            rem_caption = f"{rem_budget} min of productive time budget remaining"
+        else:
+            rem_caption = f"{format_hm(rem_budget)} of productive time budget remaining"
+    elif rem_budget == 0:
+        rem_caption = "Productive time budget fully utilized (0 min remaining)"
+    else:
+        rem_caption = f"⚠️ Over productive time budget by {format_hm(abs(rem_budget))}"
+
+    st.html(f"""
+    <div style="margin-bottom: 14px;">
+        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;">
+            <span style="font-weight: 600; font-size: 0.95rem;">Planned productive time</span>
+            <span style="font-size: 0.85rem; color: #9ca3af; font-variant-numeric: tabular-nums;">{prod_text}</span>
+        </div>
+        <div style="width: 100%; height: 7px; background-color: rgba(150, 150, 150, 0.2); border-radius: 4px; overflow: hidden;">
+            <div style="width: {min(100.0, max(0.0, prod_pct))}%; height: 100%; background-color: #3b82f6; border-radius: 4px; transition: width 0.3s ease;"></div>
+        </div>
+        <div style="font-size: 0.8rem; color: #9ca3af; margin-top: 5px;">
+            {rem_caption}
+        </div>
+    </div>
+    """)
+
+    # 6. Compact Status Row: Conflicts + Unscheduled tasks (Requirement 5)
     conflicts = detect_conflicts(selected_date)
-    if conflicts:
-        conflict_lines = []
-        for a, b in conflicts:
-            conflict_lines.append(
-                f"**{a['title']}** ({a['start_time']}–{a['end_time']}) "
-                f"overlaps with **{b['title']}** ({b['start_time']}–{b['end_time']})"
-            )
-        st.warning(
-            "⚠️ **Schedule conflicts detected** — review and adjust if needed:\n\n"
-            + "\n\n".join(f"- {line}" for line in conflict_lines)
-        )
-        with st.expander("Acknowledge conflicts"):
-            st.info(
-                "These conflicts are shown for your review. "
-                "You can intentionally keep overlapping tasks by dismissing this notice."
-            )
-            if st.button("I've reviewed the conflicts"):
-                st.success("Conflicts acknowledged. Your schedule remains unchanged.")
+    pref_conflicts = timeline_data.get("preference_conflicts", [])
+    total_conflicts = len(conflicts) + len(pref_conflicts)
+    unscheduled = [dict(o) if not isinstance(o, dict) else o for o in occurrences if not o.get("start_time")]
+    unsched_count = len(unscheduled)
 
-    # Visual Integration of Planning Preferences (Part 10B)
-    timeline_data = compute_integrated_daily_timeline(selected_date, occurrences)
-    render_preferences_summary_bar(timeline_data)
+    if total_conflicts == 0:
+        conflict_html = """
+        <span style="display: inline-flex; align-items: center; gap: 6px; color: #10b981; font-size: 0.88rem; font-weight: 500;">
+            <span style="display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid #10b981; font-size: 9px; line-height: 1; font-weight: 700;">✓</span>
+            No scheduling conflicts
+        </span>
+        """
+    else:
+        conflict_html = f"""
+        <span style="display: inline-flex; align-items: center; gap: 6px; color: #f59e0b; font-size: 0.88rem; font-weight: 600;">
+            ⚠️ {total_conflicts} scheduling conflict{'s' if total_conflicts > 1 else ''}
+        </span>
+        """
+
+    unscheduled_html = f"""
+    <span style="display: inline-flex; align-items: center; gap: 6px; color: #9ca3af; font-size: 0.88rem;">
+        <span style="font-size: 1.1rem; line-height: 1; color: #9ca3af;">⁝≡</span>
+        {unsched_count} unscheduled task{'s' if unsched_count != 1 else ''}
+    </span>
+    """
+
+    st.html(f"""
+    <div style="display: flex; justify-content: space-between; align-items: center; padding: 4px 0 10px 0;">
+        <div>{conflict_html}</div>
+        <div>{unscheduled_html}</div>
+    </div>
+    """)
+
+    if total_conflicts > 0:
+        with st.expander(f"⚠️ View Scheduling Conflict Details ({total_conflicts})", expanded=False):
+            for a, b in conflicts:
+                st.write(f"- **{a['title']}** ({a['start_time']}–{a['end_time']}) overlaps with **{b['title']}** ({b['start_time']}–{b['end_time']})")
+            for pc in pref_conflicts:
+                st.write(f"- {pc}")
+
+    st.divider()
 
     # -----------------------------------------------------------------------
     # Dialogs
@@ -707,144 +809,22 @@ if nav_selection == "📅 Daily Schedule":
         if cancel_col.button("Cancel", use_container_width=True):
             st.rerun()
 
-
     # -----------------------------------------------------------------------
-    # Flash messages
+    # 📅 Daily Schedule — visual timeline matching design-suggestion.png
     # -----------------------------------------------------------------------
-    if st.session_state.pop("task_updated", False):
-        st.success("Task updated successfully.")
-    if st.session_state.pop("task_deleted", False):
-        st.success("Task permanently deleted.")
-    if st.session_state.pop("task_archived", False):
-        st.success("Task archived successfully.")
-    if st.session_state.pop("occurrence_rescheduled", False):
-        st.success("Occurrence rescheduled successfully.")
-    if "task_completed_msg" in st.session_state:
-        st.success(st.session_state.pop("task_completed_msg"))
-    if "history_updated_msg" in st.session_state:
-        st.success(st.session_state.pop("history_updated_msg"))
-    if "unplanned_logged_msg" in st.session_state:
-        st.success(st.session_state.pop("unplanned_logged_msg"))
-
-    # -----------------------------------------------------------------------
-    # Timeline Card Rendering
-    # -----------------------------------------------------------------------
-    STATUS_BADGES = {
-        "pending": ":gray-badge[Pending]",
-        "completed": ":green-badge[Completed]",
-        "skipped": ":orange-badge[Skipped]",
-    }
-
-    PRIORITY_ICONS = {
-        "high": "🔴",
-        "medium": "🟡",
-        "low": "🟢",
-    }
-
-    goals_by_id = {g.id: g.title for g in list_goals(active_only=False)}
-
-    def render_occurrence_card(occurrence, overlaps=None):
-        occ_id = occurrence["id"]
-        task_id = occurrence["task_id"]
-        status = occurrence["status"]
-
-        title = occurrence["title"]
-        if status == "completed":
-            title = f"~~{title}~~"
-
-        start_t = get_field(occurrence, "start_time")
-        end_t = get_field(occurrence, "end_time")
-        time_range = format_time_range(start_t, end_t)
-
-        meta = []
-        if time_range:
-            meta.append(time_range)
-        minutes = get_field(occurrence, "estimated_minutes")
-        if minutes:
-            meta.append(f"{minutes} min")
-        category = get_field(occurrence, "category")
-        if category:
-            meta.append(category)
-
-        # Fixed vs Flexible indicator (Ex04)
-        is_fixed = bool(get_field(occurrence, "is_fixed", 0))
-        meta.append("🔒 Fixed" if is_fixed else "🔄 Flexible")
-
-        priority = str(occurrence["priority"])
-        icon = PRIORITY_ICONS.get(priority, "")
-        meta.append(f"{icon} {priority.capitalize()} priority")
-
-        # Associated Goal indicator (Ex03)
-        goal_id = get_field(occurrence, "goal_id")
-        if goal_id and goal_id in goals_by_id:
-            meta.append(f"🎯 Goal: {goals_by_id[goal_id]}")
-
-        if get_field(occurrence, "task_type") == "recurring":
-            meta.append("Recurring")
-
-        with st.container(border=True, key=f"card_{occ_id}"):
-            info_col, badge_col = st.columns([5, 1])
-
-            with info_col:
-                st.markdown(f"**{title}**")
-                st.caption(" · ".join(meta))
-                if overlaps:
-                    st.caption(f"⚠️ *Overlaps with protected routine: {', '.join(overlaps)}*")
-
-            with badge_col:
-                with st.container(key=f"badge_{occ_id}"):
-                    st.markdown(
-                        STATUS_BADGES.get(
-                            status, f":gray-badge[{str(status).capitalize()}]"
-                        )
-                    )
-
-            with st.container(key=f"actions_{occ_id}"):
-                if status == "completed":
-                    if st.button("Completed", key=f"completed_{occ_id}", type="primary", icon=":material/check:", use_container_width=True):
-                        run_status_action(reopen_occurrence, occ_id)
-                else:
-                    if st.button("Complete", key=f"complete_{occ_id}", disabled=(status != "pending"), use_container_width=True):
-                        run_status_action(complete_occurrence, occ_id)
-
-                if status == "skipped":
-                    if st.button("Skipped", key=f"skipped_{occ_id}", type="primary", icon=":material/skip_next:", use_container_width=True):
-                        run_status_action(reopen_occurrence, occ_id)
-                else:
-                    if st.button("Skip", key=f"skip_{occ_id}", disabled=(status != "pending"), use_container_width=True):
-                        run_status_action(skip_occurrence, occ_id)
-
-                if st.button("Edit", key=f"edit_{occ_id}", icon=":material/edit:", use_container_width=True):
-                    edit_task_dialog(task_id)
-
-                if status == "pending":
-                    if st.button("Reschedule", key=f"reschedule_{occ_id}", icon=":material/schedule:", use_container_width=True):
-                        reschedule_occurrence_dialog(
-                            occurrence_id=occ_id,
-                            task_title=occurrence["title"],
-                            current_date=occurrence["scheduled_date"],
-                            current_start=occurrence["start_time"],
-                            current_duration=get_field(occurrence, "estimated_minutes") or 30,
-                            current_is_fixed=is_fixed,
-                        )
-
-                if st.button("Delete", key=f"delete_{occ_id}", icon=":material/delete:", use_container_width=True):
-                    confirm_delete_task(task_id, occurrence["title"])
-
-                if st.button("Archive", key=f"archive_{occ_id}", icon=":material/inventory_2:", use_container_width=True):
-                    confirm_archive_task(task_id, occurrence["title"])
-
-    # -----------------------------------------------------------------------
-    # 📅 Daily Schedule — visual timeline matching daily-schedule.png
-    # -----------------------------------------------------------------------
-    prefs = get_preferences()
     view_items = get_daily_schedule_view_items(selected_date, occurrences, prefs=prefs)
     unscheduled = [dict(o) if not isinstance(o, dict) else o for o in occurrences if not o.get("start_time")]
 
     col_hdr_l, col_hdr_r = st.columns([4, 2])
     with col_hdr_l:
-        st.markdown("### 📅 Daily Schedule")
-        st.caption("⚪ Routine &nbsp;&nbsp; 🔵 Flexible Activity &nbsp;&nbsp; 🟠 🔒 Fixed Activity")
+        st.markdown("<h3 style='margin: 0; font-weight: 700; font-size: 1.35rem;'>Daily Schedule</h3>", unsafe_allow_html=True)
+        st.html("""
+        <div style="font-size: 0.82rem; color: #9ca3af; margin-top: 3px;">
+            <span style="color: #9ca3af;">●</span> Routine &nbsp;&nbsp;
+            <span style="color: #3b82f6;">●</span> Flexible activity &nbsp;&nbsp;
+            <span style="color: #f59e0b;">●</span> Fixed activity
+        </div>
+        """)
     with col_hdr_r:
         if st.button("+ Log unplanned activity", icon=":material/add:", help="Retrospectively log an activity not on the schedule (Exercise 08)"):
             log_unplanned_activity_dialog(selected_date)
@@ -1065,31 +1045,6 @@ if nav_selection == "📅 Daily Schedule":
                                 confirm_delete_occurrence_or_task(u_id, u_tid, u_title, is_rec)
                             if st.button("Archive task", key=f"u_arch_{u_id}", icon=":material/inventory_2:", help="Archive task"):
                                 confirm_archive_task(u_tid, u_title)
-
-        # -------------------------------------------------------------------
-        # Bottom metrics footer matching daily-schedule.png
-        # -------------------------------------------------------------------
-        st.divider()
-        scheduled_productive_min = sum(
-            item.get("duration_minutes", 0)
-            for item in view_items
-            if not item.get("is_routine", False) and item.get("type") in ("activity", "fixed")
-        )
-        fc1, fc2 = st.columns(2)
-        with fc1:
-            st.caption("Wake-up time")
-            st.markdown(f"**{prefs.wake_up_time or '08:00'}**")
-        with fc2:
-            st.caption("Bedtime")
-            st.markdown(f"**{prefs.bedtime or '22:00'}**")
-
-        fc3, fc4 = st.columns(2)
-        with fc3:
-            st.caption("Scheduled activities")
-            st.markdown(f"**{format_duration_display(scheduled_productive_min)}**")
-        with fc4:
-            st.caption("Daily productive limit")
-            st.markdown(f"**{format_duration_display(prefs.max_productive_minutes_per_day or 480)}**")
 
         # -------------------------------------------------------------------
         # Comprehensive 24-Hour Time Accounting Breakdown (Exercise 07)
