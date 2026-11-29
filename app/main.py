@@ -52,6 +52,7 @@ from app.history import (
 from app.models import (
     VALID_ROLES,
     AvailabilityWindow,
+    DailyReflection,
     GoalCreate,
     PlanningPreferences,
     TaskCreate,
@@ -96,6 +97,17 @@ from app.timeline import (
     is_current_activity,
     render_preferences_summary_bar,
     render_routine_card,
+)
+from app.wellbeing import (
+    add_wellbeing_item,
+    delete_wellbeing_item,
+    get_daily_checklist,
+    get_reflection,
+    get_weekly_wellbeing_summary,
+    list_wellbeing_items,
+    save_daily_checklist,
+    save_reflection,
+    update_wellbeing_item,
 )
 from app.workload import build_planning_context, check_workload_overload
 
@@ -189,6 +201,152 @@ def render_save_confirmation(section_key: str) -> None:
     if conf and conf.get("section") == section_key:
         st.success(conf["message"])
         del st.session_state["save_confirmation"]
+
+
+# ===========================================================================
+# DAILY REFLECTION & DAILY WELLBEING (Step 10F)
+# Personal data: stored locally only, never added to the AI planning context.
+# ===========================================================================
+MOOD_LABELS = {
+    1: "😞 Very low", 2: "😞 Very low",
+    3: "🙁 Low", 4: "🙁 Low",
+    5: "😐 Okay", 6: "😐 Okay",
+    7: "🙂 Good", 8: "🙂 Good",
+    9: "😄 Very good", 10: "😄 Very good",
+}
+
+
+def render_daily_reflection(target_date: date) -> None:
+    """Compact, editable reflection for one date. Only mood is required."""
+    existing = get_reflection(target_date)
+    k = target_date.isoformat()
+
+    with st.container(border=True):
+        st.markdown("#### 🌙 Daily Reflection")
+        st.caption("Take a moment to reflect on your day.")
+
+        mood = st.slider(
+            "How did you feel today?",
+            min_value=1, max_value=10,
+            value=existing.mood if existing else 5,
+            key=f"refl_mood_{k}",
+        )
+        st.caption(f"{MOOD_LABELS[mood]} · {mood}/10")
+
+        rate_energy = st.toggle(
+            "Rate energy level",
+            value=bool(existing and existing.energy is not None),
+            key=f"refl_energy_on_{k}",
+        )
+        energy = None
+        if rate_energy:
+            energy = st.slider(
+                "Energy level",
+                min_value=1, max_value=10,
+                value=(existing.energy if existing and existing.energy else 5),
+                key=f"refl_energy_{k}",
+            )
+
+        went_well = st.text_area(
+            "What went well today? (optional)",
+            value=(existing.went_well or "") if existing else "",
+            placeholder="Something I am happy about today...",
+            height=80, key=f"refl_well_{k}",
+        )
+        improve = st.text_area(
+            "What could I do differently tomorrow? (optional)",
+            value=(existing.improve_tomorrow or "") if existing else "",
+            placeholder="Something I would like to improve...",
+            height=80, key=f"refl_improve_{k}",
+        )
+        notes = st.text_area(
+            "Personal notes (optional)",
+            value=(existing.notes or "") if existing else "",
+            placeholder="Anything on your mind...",
+            height=80, key=f"refl_notes_{k}",
+        )
+
+        if st.button("Save Reflection", type="primary", key=f"refl_save_{k}"):
+            try:
+                save_reflection(DailyReflection(
+                    reflection_date=k,
+                    mood=int(mood),
+                    energy=int(energy) if energy is not None else None,
+                    went_well=went_well,
+                    improve_tomorrow=improve,
+                    notes=notes,
+                ))
+                set_save_confirmation("reflection", "Daily reflection saved successfully.")
+                st.rerun()
+            except ValueError as e:
+                st.error(str(e))
+
+        render_save_confirmation("reflection")
+        if existing:
+            st.caption(f"Last saved {existing.updated_at[:16].replace('T', ' ')} · stored locally only.")
+        else:
+            st.caption("No reflection recorded for this day yet · stored locally only.")
+
+
+def _save_wellbeing_checklist(day_iso: str, item_ids: list[int]) -> None:
+    """on_change callback: record the whole day's checklist so unchecked items are explicit."""
+    save_daily_checklist(day_iso, {
+        item_id: bool(st.session_state.get(f"wb_{day_iso}_{item_id}", False))
+        for item_id in item_ids
+    })
+
+
+def render_daily_wellbeing(target_date: date) -> None:
+    """Compact Daily Wellbeing checklist for one date; each toggle is saved immediately."""
+    checklist = get_daily_checklist(target_date)
+    k = checklist["date"]
+    items = checklist["items"]
+
+    with st.container(border=True):
+        st.markdown("#### 🌿 Daily Wellbeing")
+        st.caption("Small things that make life better.")
+
+        if not items:
+            st.info("No checklist items yet. Add some in Planning Preferences → 🌿 Wellbeing.")
+            return
+
+        done, total = checklist["checked_count"], checklist["total"]
+        h_left, h_right = st.columns(2)
+        h_left.markdown(f"**{done} / {total}**")
+        if checklist["recorded"]:
+            status = "Completed today" if target_date == date.today() else "Completed this day"
+        else:
+            status = "Not recorded yet"
+        h_right.markdown(
+            f"<div style='text-align:right;color:#9ca3af;font-size:0.85rem;'>{status}</div>",
+            unsafe_allow_html=True,
+        )
+        st.progress(done / total if total else 0.0)
+
+        item_ids = [i["item_id"] for i in items]
+        for item in items:
+            label = f"~~{item['label']}~~" if item["is_checked"] else item["label"]
+            if not item["is_active"]:
+                label += " *(removed item)*"
+            st.checkbox(
+                label,
+                value=bool(item["is_checked"]),
+                key=f"wb_{k}_{item['item_id']}",
+                on_change=_save_wellbeing_checklist,
+                args=(k, item_ids),
+            )
+
+        st.caption("You don't need to complete every item. Notice what you did to take care of yourself today.")
+
+        week = get_weekly_wellbeing_summary(target_date)
+        week_start = date.fromisoformat(week["start_date"])
+        week_end = date.fromisoformat(week["end_date"])
+        parts = [f"Checklist recorded {week['checklist_days']}/7 days"]
+        if week["average_mood"] is not None:
+            parts.append(f"avg mood {week['average_mood']:.1f}/10")
+        if week["average_energy"] is not None:
+            parts.append(f"avg energy {week['average_energy']:.1f}/10")
+        st.caption(f"This week ({week_start:%b %d} – {week_end:%b %d}): " + " · ".join(parts))
 
 
 # ===========================================================================
@@ -1216,6 +1374,16 @@ if nav_selection == "📅 Daily Schedule":
         if accounting["missing_actual_count"] > 0:
             st.caption(f"ℹ️ {accounting['missing_actual_count']} completed activity{' has' if accounting['missing_actual_count'] == 1 else 'ies have'} no actual duration recorded.")
 
+    # -------------------------------------------------------------------
+    # Daily Reflection & Daily Wellbeing
+    # -------------------------------------------------------------------
+    st.divider()
+    refl_col, wb_col = st.columns([2, 2], gap="medium")
+    with refl_col:
+        render_daily_reflection(selected_date)
+    with wb_col:
+        render_daily_wellbeing(selected_date)
+
     # -----------------------------------------------------------------------
     # Add a new task Form
     # -----------------------------------------------------------------------
@@ -1372,13 +1540,14 @@ elif nav_selection == "⚙️ Planning Preferences":
     st.header("⚙️ Planning Preferences & User Profile")
     st.caption("Configure personal goals, daily routines, availability windows, and workload parameters for the planner.")
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "👤 Profile & Roles",
         "⏰ Daily Routine",
         "🗓️ Weekly Availability",
         "⚡ Energy & Productivity",
         "🎯 Personal Goals",
         "📊 Workload & Capacity",
+        "🌿 Wellbeing",
     ])
 
     current_profile = get_profile()
@@ -1779,6 +1948,58 @@ elif nav_selection == "⚙️ Planning Preferences":
                 st.progress(min(1.0, pct / 100.0))
         else:
             st.info("No active goals to track.")
+
+    # -----------------------------------------------------------------------
+    # TAB 7: Daily Wellbeing Checklist Items (Step 10F)
+    # -----------------------------------------------------------------------
+    with tab7:
+        st.subheader("🌿 Daily Wellbeing Checklist")
+        st.caption(
+            "Customize the small daily habits that help you take care of yourself. "
+            "This is for self-care, not performance: it is kept separate from task and productivity metrics. "
+            "Removing an item keeps its past records."
+        )
+
+        wb_items = list_wellbeing_items()
+        if wb_items:
+            for item in wb_items:
+                wi_c1, wi_c2 = st.columns([8, 1], vertical_alignment="bottom")
+                wi_c1.text_input(
+                    "Checklist item", value=item.label,
+                    key=f"wb_item_label_{item.id}", label_visibility="collapsed",
+                )
+                if wi_c2.button("", key=f"wb_item_del_{item.id}", icon=":material/delete:", help="Remove from checklist"):
+                    delete_wellbeing_item(item.id)
+                    set_save_confirmation("wellbeing_items", "Checklist item removed successfully.")
+                    st.rerun()
+
+            if st.button("Save Checklist Items", type="primary"):
+                edited = {item.id: st.session_state.get(f"wb_item_label_{item.id}", item.label).strip() for item in wb_items}
+                if any(not label for label in edited.values()):
+                    st.error("Checklist item cannot be empty.")
+                else:
+                    for item in wb_items:
+                        if edited[item.id] != item.label:
+                            update_wellbeing_item(item.id, edited[item.id])
+                    set_save_confirmation("wellbeing_items", "Wellbeing checklist saved successfully.")
+                    st.rerun()
+
+            render_save_confirmation("wellbeing_items")
+        else:
+            st.info("Your checklist is empty. Add an item below.")
+
+        st.markdown("#### Add a checklist item")
+        with st.form("add_wellbeing_item_form", clear_on_submit=True):
+            new_wb_label = st.text_input("New item", placeholder="e.g. Call a friend or family member")
+            if st.form_submit_button("Add Item"):
+                try:
+                    add_wellbeing_item(new_wb_label)
+                    set_save_confirmation("wellbeing_add", "Checklist item added successfully.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+        render_save_confirmation("wellbeing_add")
 
 
 # ===========================================================================

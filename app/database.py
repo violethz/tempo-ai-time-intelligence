@@ -149,7 +149,56 @@ CREATE TABLE IF NOT EXISTS api_usage (
 
 CREATE INDEX IF NOT EXISTS idx_api_usage_timestamp
     ON api_usage (request_timestamp);
+
+-- Wellbeing data is deliberately kept apart from tasks and productivity
+-- metrics. It is personal, stays local, and is never sent to AI providers.
+CREATE TABLE IF NOT EXISTS daily_reflections (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    reflection_date  TEXT    NOT NULL UNIQUE,   -- YYYY-MM-DD, one per day
+    mood             INTEGER NOT NULL CHECK (mood BETWEEN 1 AND 10),
+    energy           INTEGER CHECK (energy IS NULL OR energy BETWEEN 1 AND 10),
+    went_well        TEXT,
+    improve_tomorrow TEXT,
+    notes            TEXT,
+    created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS wellbeing_items (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    label      TEXT    NOT NULL CHECK (length(trim(label)) > 0),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+-- A row exists only once the checklist was recorded for that day, so a
+-- missing row ("no record") is distinguishable from is_checked = 0.
+CREATE TABLE IF NOT EXISTS daily_wellbeing_checks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    check_date TEXT    NOT NULL,   -- YYYY-MM-DD
+    item_id    INTEGER NOT NULL,
+    item_label TEXT    NOT NULL,   -- label snapshot at the time of recording
+    is_checked INTEGER NOT NULL DEFAULT 0 CHECK (is_checked IN (0, 1)),
+    updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    FOREIGN KEY (item_id) REFERENCES wellbeing_items (id) ON DELETE CASCADE,
+    UNIQUE (check_date, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wellbeing_checks_date
+    ON daily_wellbeing_checks (check_date);
 """
+
+DEFAULT_WELLBEING_ITEMS = [
+    "Get sufficient sleep.",
+    "Shower and eat properly.",
+    "Walk outside for at least 20 minutes.",
+    "Complete one important task.",
+    "Listen to or play music I enjoy.",
+    "Focus on myself instead of comparing myself with others.",
+    "Learn a useful skill.",
+]
 
 
 def resolve_db_path(db_path=None):
@@ -228,7 +277,17 @@ def initialize_database(db_path=None):
     conn = get_connection(db_path)
     try:
         with conn:  # commits on success, rolls back on error
+            # Seed default wellbeing items only when the table is first
+            # created, so items the user deleted never come back.
+            had_wellbeing_items = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wellbeing_items'"
+            ).fetchone() is not None
             conn.executescript(SCHEMA)
             _migrate_database(conn)
+            if not had_wellbeing_items:
+                conn.executemany(
+                    "INSERT INTO wellbeing_items (label, sort_order) VALUES (?, ?)",
+                    [(label, i) for i, label in enumerate(DEFAULT_WELLBEING_ITEMS)],
+                )
     finally:
         conn.close()

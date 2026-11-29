@@ -211,3 +211,32 @@ class PlanningContext:
     def to_json(self, indent: int = 2) -> str:
         """Serialize planning context to a formatted JSON string."""
         return json.dumps(self.to_dict(), indent=indent, default=str)
+
+
+# ---------------------------------------------------------------------------
+# Daily Reflection & Wellbeing (Step 10F)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DailyReflection:
+    """One editable self-reflection per date. Only mood is required."""
+
+    reflection_date: str               # YYYY-MM-DD
+    mood: int                          # 1-10
+    energy: int | None = None          # 1-10, optional
+    went_well: str | None = None
+    improve_tomorrow: str | None = None
+    notes: str | None = None
+    id: int | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass
+class WellbeingItem:
+    """A user-editable Daily Wellbeing checklist item."""
+
+    id: int
+    label: str
+    sort_order: int = 0
+    is_active: bool = True

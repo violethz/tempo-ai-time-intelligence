@@ -125,6 +125,13 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 - **Unscheduled Tasks Management**: Dedicated section with total workload estimate, priority markers, and one-click transition into Smart Planner optimization.
 - **Cross-Midnight Duration Safety**: Accurately computes duration and calendar constraints across day boundaries without negative values.
 
+### 11. Daily Reflection & Wellbeing (Step 10F)
+- **Daily Reflection**: Below the Daily Schedule timeline (after Bedtime). Mood (1–10) is the only required field; energy level, what went well, what to change tomorrow, and personal notes are optional. One editable record per date, loaded automatically when navigating dates.
+- **Daily Wellbeing Checklist**: Seven editable self-care items with a daily `x / y` progress bar. Each toggle is saved immediately. Items can be added, renamed, and removed in **Planning Preferences → 🌿 Wellbeing**; removing an item with history archives it so past records are kept.
+- **Missing vs. Unchecked**: Days without a record are stored as missing (`None`), distinct from recorded-but-unchecked items (`False`). Averages never count missing days as zero.
+- **Separate & Local**: Stored in dedicated SQLite tables (`daily_reflections`, `wellbeing_items`, `daily_wellbeing_checks`), kept apart from task and productivity metrics, and never included in the AI planning context.
+- **Analytics-Ready Retrieval** (`app/wellbeing.py`): `get_wellbeing_daily_series()`, `summarize_wellbeing()`, and `get_weekly_wellbeing_summary()` for the weekly/monthly Personal Analytics planned in Part 12.
+
 ---
 
 ## Installation & Setup
