@@ -222,7 +222,7 @@ def test_is_current_activity_requires_today():
 
 
 def test_is_current_activity_eligibility():
-    """Verify completed/skipped tasks and buffers/markers are never highlighted."""
+    """The NOW highlight is independent of status (Prompt 16); only zero-length markers are excluded."""
     target_date = date(2026, 11, 28)
     tz = ZoneInfo("UTC")
     now_dt = datetime(2026, 11, 28, 12, 30, tzinfo=tz)  # 12:30 -> 750 min
@@ -237,7 +237,7 @@ def test_is_current_activity_eligibility():
     }
     assert is_current_activity(item_pending, target_date, now_dt) is True
 
-    # 2. Completed task -> False
+    # 2. Completed task -> True (highlight shows where you are, not completion)
     item_completed = {
         "type": "activity",
         "title": "Finished Task",
@@ -245,9 +245,9 @@ def test_is_current_activity_eligibility():
         "end_m": 780,
         "status": "completed",
     }
-    assert is_current_activity(item_completed, target_date, now_dt) is False
+    assert is_current_activity(item_completed, target_date, now_dt) is True
 
-    # 3. Skipped task -> False
+    # 3. Skipped task -> True
     item_skipped = {
         "type": "activity",
         "title": "Skipped Task",
@@ -255,7 +255,7 @@ def test_is_current_activity_eligibility():
         "end_m": 780,
         "status": "skipped",
     }
-    assert is_current_activity(item_skipped, target_date, now_dt) is False
+    assert is_current_activity(item_skipped, target_date, now_dt) is True
 
     # 4. Protected Routine (lunch) -> True
     item_lunch = {
@@ -277,7 +277,7 @@ def test_is_current_activity_eligibility():
     }
     assert is_current_activity(item_marker, target_date, now_dt) is False
 
-    # 6. Buffer -> False
+    # 6. Buffer -> True
     item_buffer = {
         "type": "buffer",
         "title": "Transition Buffer",
@@ -285,9 +285,9 @@ def test_is_current_activity_eligibility():
         "end_m": 760,
         "is_routine": True,
     }
-    assert is_current_activity(item_buffer, target_date, now_dt) is False
+    assert is_current_activity(item_buffer, target_date, now_dt) is True
 
-    # 7. Unallocated -> False
+    # 7. Unallocated -> True
     item_unalloc = {
         "type": "unallocated",
         "title": "Unallocated Time",
@@ -295,7 +295,7 @@ def test_is_current_activity_eligibility():
         "end_m": 800,
         "is_routine": True,
     }
-    assert is_current_activity(item_unalloc, target_date, now_dt) is False
+    assert is_current_activity(item_unalloc, target_date, now_dt) is True
 
 
 def test_is_current_activity_timezone_conversions():

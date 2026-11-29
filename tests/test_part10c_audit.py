@@ -276,7 +276,8 @@ class TestPart10CTimeAudit:
         assert buffer_item["time_str"] == "10:00–10:15"
         assert buffer_item["duration_minutes"] == 15
 
-        unalloc_item = next(it for it in items if it["title"] == "Unallocated Time")
+        # The gap after the buffer (other unallocated blocks also cover the rest of the waking day)
+        unalloc_item = next(it for it in items if it["title"] == "Unallocated Time" and it["start_m"] == 615)
         assert unalloc_item["time_str"] == "10:15–11:00"
         assert unalloc_item["duration_minutes"] == 45
 

@@ -9,7 +9,7 @@ import streamlit as st
 import sys
 from datetime import date, datetime, time, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import available_timezones
 
 # Silence harmless Windows Proactor connection-reset noise on client browser refresh/close
 if sys.platform.startswith("win"):
@@ -34,6 +34,7 @@ try:
 except ImportError:
     pass
 
+from app.add_task_form import render_add_task_form
 from app.database import initialize_database
 from app.goals import (
     archive_goal,
@@ -116,10 +117,13 @@ from app.timeline import (
     compute_day_time_accounting,
     compute_integrated_daily_timeline,
     format_duration_display,
+    find_current_item_index,
+    find_slot_conflicts,
     get_daily_schedule_view_items,
-    is_current_activity,
+    now_in_timezone,
     render_preferences_summary_bar,
     render_routine_card,
+    resolve_timezone,
 )
 from app.wellbeing import (
     add_wellbeing_item,
@@ -393,6 +397,9 @@ if nav_selection == "📅 Daily Schedule":
         st.success(st.session_state.pop("history_updated_msg"))
     if "unplanned_logged_msg" in st.session_state:
         st.success(st.session_state.pop("unplanned_logged_msg"))
+    if "task_created" in st.session_state:
+        created_message = st.session_state.pop("task_created")
+        st.success(created_message if isinstance(created_message, str) else "Task created.")
 
     # 2. Date selection & Preferences
     prefs = get_preferences()
@@ -1038,42 +1045,71 @@ if nav_selection == "📅 Daily Schedule":
     # -----------------------------------------------------------------------
     # 📅 Daily Schedule — visual timeline matching design-suggestion.png
     # -----------------------------------------------------------------------
+    @st.dialog("Add a new task")
+    def add_task_dialog(target_date: date, start_time: str | None = None, duration: int | None = None):
+        """The single Add Task dialog, used by the header button and the "+"
+        on Unallocated Time blocks (which prefill date, start time, and duration)."""
+        render_add_task_form(target_date, start_time, duration)
+
+    def open_add_task_dialog(target_date: date, start_time: str | None = None, duration: int | None = None) -> None:
+        """Open the Add Task dialog with fresh fields (prefills apply each time)."""
+        for k in [k for k in st.session_state if str(k).startswith("atd_")]:
+            del st.session_state[k]
+        add_task_dialog(target_date, start_time, duration)
+
+    # Buttons inside the auto-refreshing timeline fragment must not open dialogs
+    # directly: the fragment's next refresh would close them (and lose input).
+    # They record a request and rerun the full app, which opens the dialog here,
+    # outside the fragment.
+    def request_dialog(name: str, **kwargs: Any) -> None:
+        st.session_state["ds_pending_dialog"] = (name, kwargs)
+        st.rerun()
+
+    DS_DIALOGS = {
+        "add_task": open_add_task_dialog,
+        "edit_task": edit_task_dialog,
+        "reschedule": reschedule_occurrence_dialog,
+        "complete": complete_occurrence_dialog,
+        "edit_history": edit_history_dialog,
+        "delete": confirm_delete_occurrence_or_task,
+        "archive": confirm_archive_task,
+    }
+    pending_dialog = st.session_state.pop("ds_pending_dialog", None)
+    if pending_dialog:
+        DS_DIALOGS[pending_dialog[0]](**pending_dialog[1])
+
+    # -----------------------------------------------------------------------
+    # 📅 Daily Schedule — visual timeline matching suggested-ui-layout.png
+    # -----------------------------------------------------------------------
     unscheduled = [dict(o) if not isinstance(o, dict) else o for o in occurrences if not o.get("start_time")]
 
-    col_hdr_l, col_hdr_r = st.columns([4, 2])
+    col_hdr_l, col_hdr_r = st.columns([3, 3], vertical_alignment="center")
     with col_hdr_l:
         st.markdown("<h3 style='margin: 0; font-weight: 700; font-size: 1.35rem;'>Daily Schedule</h3>", unsafe_allow_html=True)
         st.html("""
         <div style="font-size: 0.82rem; color: #9ca3af; margin-top: 3px;">
             <span style="color: #9ca3af;">●</span> Routine &nbsp;&nbsp;
-            <span style="color: #3b82f6;">●</span> Flexible activity &nbsp;&nbsp;
-            <span style="color: #f59e0b;">●</span> Fixed activity
+            <span style="color: #3b82f6;">●</span> Flexible &nbsp;&nbsp;
+            <span style="color: #f59e0b;">●</span> Fixed &nbsp;&nbsp;
+            <span style="color: #6b7280;">○</span> Unallocated
         </div>
         """)
-    with col_hdr_r:
-        if st.button("+ Log unplanned activity", icon=":material/add:", help="Retrospectively log an activity not on the schedule (Exercise 08)"):
+    with col_hdr_r, st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button("Add a new task", icon=":material/add:", key="ds_add_task",
+                     help="Create a one-time or recurring task"):
+            open_add_task_dialog(selected_date)
+        if st.button("Log unplanned activity", icon=":material/add:", key="ds_log_unplanned",
+                     help="Retrospectively log an activity not on the schedule (Exercise 08)"):
             log_unplanned_activity_dialog(selected_date)
 
     @st.fragment(run_every=60)
     def render_daily_schedule_timeline(target_date: date, occs: list[dict[str, Any]], p_prefs: Any, p_profile: Any):
         view_items = get_daily_schedule_view_items(target_date, occs, prefs=p_prefs)
 
-        tz_str = getattr(p_profile, "timezone", None) or "UTC"
-        try:
-            user_tz = ZoneInfo(tz_str)
-        except Exception:
-            user_tz = ZoneInfo("UTC")
-        now_dt = datetime.now(user_tz)
-
-        # Identify current active activity (at most one)
-        active_idx = None
-        if target_date == now_dt.date():
-            for idx, item in enumerate(view_items):
-                if is_current_activity(item, target_date, now_dt):
-                    if active_idx is None:
-                        active_idx = idx
-                    elif not item.get("is_routine") and view_items[active_idx].get("is_routine"):
-                        active_idx = idx
+        # "Now" in the user's configured timezone; only today's schedule is
+        # highlighted, independent of completion status.
+        now_dt = now_in_timezone(getattr(p_profile, "timezone", None))
+        active_idx = find_current_item_index(view_items, target_date, now_dt)
 
         # Inject CSS for left-border cards, shared row layout, NOW highlight, and status buttons
         st.html("""
@@ -1095,7 +1131,15 @@ if nav_selection == "📅 Daily Schedule":
             margin: 2px 0 0 0;
             line-height: 1.2;
         }
-        /* Shared row alignment & NOW highlight */
+        /* Unallocated time: muted gray text and a dashed gray indicator */
+        .ds-card.ds-unallocated {
+            border-left: 3px dashed #6b7280;
+        }
+        .ds-card.ds-unallocated .ds-title {
+            color: #9ca3af;
+            font-weight: 500;
+        }
+        /* Shared row alignment & NOW highlight (subtle green tint works in light and dark) */
         div[class*="st-key-ds_row_"] {
             border: 1px solid transparent !important;
             border-radius: 8px !important;
@@ -1103,8 +1147,8 @@ if nav_selection == "📅 Daily Schedule":
             margin-bottom: 3px !important;
         }
         div[class*="st-key-ds_active_"] {
-            border: 1px solid rgba(255, 255, 255, 0.22) !important;
-            background-color: rgba(255, 255, 255, 0.04) !important;
+            border: 1px solid rgba(16, 185, 129, 0.40) !important;
+            background-color: rgba(16, 185, 129, 0.10) !important;
             border-radius: 8px !important;
             padding: 5px 10px !important;
             margin-bottom: 3px !important;
@@ -1152,8 +1196,8 @@ if nav_selection == "📅 Daily Schedule":
                     if is_now:
                         st.markdown(
                             f"<div style='font-size: 0.85rem; font-variant-numeric: tabular-nums; line-height: 1.3;'>"
-                            f"<span style='color: #ffffff; font-weight: 600;'>{time_str}</span><br>"
-                            f"<span style='color: #3b82f6; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.5px;'>● NOW</span>"
+                            f"<span style='font-weight: 600;'>{time_str}</span><br>"
+                            f"<span style='color: #10b981; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.5px;'>● NOW</span>"
                             f"</div>",
                             unsafe_allow_html=True,
                         )
@@ -1167,8 +1211,9 @@ if nav_selection == "📅 Daily Schedule":
 
                 with col_card:
                     if is_routine or item_type in ("buffer", "unallocated"):
+                        extra_class = " ds-unallocated" if item_type == "unallocated" else ""
                         st.html(f"""
-                        <div class="ds-card" style="--bar-color: {bar_color};">
+                        <div class="ds-card{extra_class}" style="--bar-color: {bar_color};">
                             <p class="ds-title">{title}</p>
                             <p class="ds-subtitle">{subtitle}</p>
                         </div>
@@ -1194,6 +1239,16 @@ if nav_selection == "📅 Daily Schedule":
                         """)
 
                 with col_actions:
+                    if item_type == "unallocated":
+                        with st.container(horizontal=True, horizontal_alignment="right"):
+                            if st.button("", key=f"ds_quick_add_{item['start_m']}", icon=":material/add:",
+                                         help="Add a task in this free time"):
+                                request_dialog(
+                                    "add_task",
+                                    target_date=target_date,
+                                    start_time=time_str.split("–")[0],
+                                    duration=int(item.get("duration_minutes") or 30),
+                                )
                     if not is_routine and item_type not in ("buffer", "unallocated"):
                         occ = item.get("occurrence", {})
                         occ_id = occ.get("id")
@@ -1227,7 +1282,7 @@ if nav_selection == "📅 Daily Schedule":
                                         if st.button("Complete with details...", key=f"pop_comp_det_{occ_id}",
                                                      icon=":material/task_alt:",
                                                      help="Record actual duration, times, and notes"):
-                                            complete_occurrence_dialog(occ_id, occ.get("title", title), dur)
+                                            request_dialog("complete", occurrence_id=occ_id, task_title=occ.get("title", title), planned_minutes=dur)
                                         if st.button("Quick complete", key=f"pop_comp_{occ_id}",
                                                      icon=":material/check:",
                                                      help="Complete with planned duration"):
@@ -1240,7 +1295,7 @@ if nav_selection == "📅 Daily Schedule":
                                         if st.button("Edit completion history", key=f"pop_edithist_{occ_id}",
                                                      icon=":material/history_edu:",
                                                      help="Update actual duration or notes"):
-                                            edit_history_dialog(occ_id, occ.get("title", title), occ.get("actual_minutes"), occ.get("notes"))
+                                            request_dialog("edit_history", occurrence_id=occ_id, task_title=occ.get("title", title), current_actual=occ.get("actual_minutes"), current_notes=occ.get("notes"))
                                         if st.button("Reopen activity", key=f"pop_reopen_{occ_id}",
                                                      icon=":material/undo:",
                                                      help="Reopen to pending status"):
@@ -1254,13 +1309,14 @@ if nav_selection == "📅 Daily Schedule":
                                     if st.button("Edit activity", key=f"pop_edit_{occ_id}",
                                                  icon=":material/edit:",
                                                  help="Edit task properties"):
-                                        edit_task_dialog(task_id)
+                                        request_dialog("edit_task", task_id=task_id)
 
                                     if status == "pending":
                                         if st.button("Reschedule", key=f"pop_resched_{occ_id}",
                                                      icon=":material/schedule:",
                                                      help="Change date, time, or duration"):
-                                            reschedule_occurrence_dialog(
+                                            request_dialog(
+                                                "reschedule",
                                                 occurrence_id=occ_id,
                                                 task_title=occ.get("title", title),
                                                 current_date=occ.get("scheduled_date"),
@@ -1273,17 +1329,15 @@ if nav_selection == "📅 Daily Schedule":
                                     if st.button("Delete...", key=f"pop_del_{occ_id}",
                                                  icon=":material/delete:",
                                                  help="Delete single occurrence or entire task"):
-                                        confirm_delete_occurrence_or_task(occ_id, task_id, occ.get("title", title), is_recurring)
+                                        request_dialog("delete", occurrence_id=occ_id, task_id=task_id, task_title=occ.get("title", title), is_recurring=is_recurring)
 
                                     if st.button("Archive task", key=f"pop_arch_{occ_id}",
                                                  icon=":material/inventory_2:",
                                                  help="Archive task from active schedule"):
-                                        confirm_archive_task(task_id, occ.get("title", title))
+                                        request_dialog("archive", task_id=task_id, task_title=occ.get("title", title))
 
                                     if is_fixed:
                                         st.caption("🔒 Fixed Activity")
-                                    else:
-                                        st.caption("🔄 Flexible Activity")
 
     render_daily_schedule_timeline(selected_date, occurrences, prefs, profile)
 
@@ -1320,8 +1374,6 @@ if nav_selection == "📅 Daily Schedule":
             meta_parts = [f"{u_dur} min", u_cat, f"{PRIO_ICONS.get(u_prio, '')} {u_prio.capitalize()}"]
             if u_fixed:
                 meta_parts.append("🔒 Fixed Activity")
-            else:
-                meta_parts.append("Flexible Activity")
             if occ.get("goal_id"):
                 meta_parts.append("🎯 Goal linked")
             if occ.get("task_type") == "recurring":
@@ -1409,154 +1461,6 @@ if nav_selection == "📅 Daily Schedule":
     with wb_col:
         render_daily_wellbeing(selected_date)
 
-    # -----------------------------------------------------------------------
-    # Add a new task Form
-    # -----------------------------------------------------------------------
-    st.divider()
-    st.subheader("Add a new task")
-    st.caption("Create a one-time or recurring task with optional goal links and scheduling constraints.")
-
-    created_message = st.session_state.pop("task_created", None)
-    if created_message:
-        st.success(created_message if isinstance(created_message, str) else "Task created.")
-
-    task_type = st.radio(
-        "Task type",
-        ["one_time", "recurring"],
-        format_func=lambda v: "One-time" if v == "one_time" else "Recurring",
-        horizontal=True,
-        key="add_task_type",
-    )
-
-    recurrence_type = None
-    weekday = None
-    start_date = None
-    has_end_date = False
-    end_date = None
-    due_date = None
-
-    if task_type == "one_time":
-        due_date = st.date_input("Date", value=selected_date)
-
-    if task_type == "recurring":
-        recurrence_type = st.selectbox(
-            "Recurrence",
-            ["daily", "weekdays", "weekly"],
-            format_func=lambda value: {
-                "daily": "Every day",
-                "weekdays": "Every Monday–Friday",
-                "weekly": "Every week on a selected day",
-            }[value],
-            key="add_task_recurrence",
-        )
-
-        if recurrence_type == "weekly":
-            weekday = st.selectbox(
-                "Day of the week",
-                list(range(7)),
-                format_func=lambda i: WEEKDAY_NAMES[i],
-                key="add_task_weekday",
-            )
-
-        start_date = st.date_input("Start date", value=date.today(), key="add_task_start_date")
-        has_end_date = st.checkbox("Set an end date", value=False, key="add_task_has_end_date")
-
-        if has_end_date:
-            if (
-                "add_task_end_date" in st.session_state
-                and st.session_state["add_task_end_date"] < start_date
-            ):
-                st.session_state["add_task_end_date"] = start_date
-
-            end_date = st.date_input("End date", value=start_date, min_value=start_date, key="add_task_end_date")
-
-    # Fixed activity toggle & Goal selector outside form to allow reactive toggles
-    add_is_fixed = st.checkbox(
-        "🔒 Fixed Activity (e.g. appointment, class, meeting)",
-        value=False,
-        help="Fixed activities cannot be automatically moved by the AI planner.",
-        key="add_is_fixed",
-    )
-
-    active_goals_list = list_goals(active_only=True)
-    add_goal_options = [None] + [g.id for g in active_goals_list]
-    add_goal_labels = {None: "None (no goal)"}
-    for g in active_goals_list:
-        add_goal_labels[g.id] = f"{g.title} ({g.category or 'General'})"
-
-    add_selected_goal = st.selectbox(
-        "Associate with a goal (optional)",
-        add_goal_options,
-        format_func=lambda gid: add_goal_labels.get(gid, str(gid)),
-        key="add_goal_selector",
-    )
-
-    has_preferred_time = st.checkbox("Set a preferred time", value=False)
-
-    add_earliest = None
-    add_latest = None
-    if not add_is_fixed:
-        add_has_window = st.checkbox("Set earliest start and latest end window", value=False)
-        if add_has_window:
-            c1_win, c2_win = st.columns(2)
-            w_e = c1_win.time_input("Earliest start time", value=time(8, 0))
-            w_l = c2_win.time_input("Latest end time", value=time(18, 0))
-            add_earliest = w_e.strftime("%H:%M")
-            add_latest = w_l.strftime("%H:%M")
-
-    with st.form("add_task_form", clear_on_submit=True):
-        title = st.text_input("Task title", placeholder="e.g. Complete AWS certification module")
-
-        priority_col, duration_col = st.columns(2)
-        priority = priority_col.selectbox("Priority", ["low", "medium", "high"], index=1, format_func=str.capitalize)
-        duration_minutes = duration_col.number_input("Duration (minutes)", min_value=1, max_value=1440, value=30, step=5)
-
-        preferred_time = None
-        if has_preferred_time:
-            preferred_time = st.time_input("Preferred time", value=time(9, 0))
-
-        submitted = st.form_submit_button("Add task")
-
-    if submitted:
-        if not title.strip():
-            st.error("Please enter a task title.")
-        else:
-            try:
-                task = TaskCreate(
-                    title=title.strip(),
-                    priority=priority,
-                    estimated_minutes=int(duration_minutes),
-                    task_type=task_type,
-                    recurrence_rule=recurrence_type if task_type == "recurring" else "none",
-                    recurrence_weekday=weekday if task_type == "recurring" and recurrence_type == "weekly" else None,
-                    preferred_time=preferred_time.strftime("%H:%M") if preferred_time is not None else None,
-                    start_date=start_date.isoformat() if task_type == "recurring" and start_date is not None else (due_date.isoformat() if task_type == "one_time" and due_date is not None else None),
-                    end_date=end_date.isoformat() if task_type == "recurring" and has_end_date and end_date is not None else None,
-                    is_fixed=add_is_fixed,
-                    earliest_start_time=add_earliest,
-                    latest_end_time=add_latest,
-                    goal_id=add_selected_goal,
-                )
-
-                create_task(task)
-
-                if task_type == "recurring":
-                    generation_start = start_date
-                    generation_end = end_date if end_date is not None else date.today()
-                    if generation_end >= generation_start:
-                        generate_occurrences(generation_start, generation_end)
-                else:
-                    generate_occurrences(due_date, due_date)
-
-            except ValueError as exc:
-                st.error(str(exc))
-            else:
-                if task_type == "one_time":
-                    st.session_state["task_created"] = f"Task created for {due_date:%A, %B %d, %Y}."
-                else:
-                    st.session_state["task_created"] = "Task created."
-                st.rerun()
-
 
 # ===========================================================================
 # PAGE 2: PLANNING PREFERENCES & USER PROFILE (Ex 05)
@@ -1626,7 +1530,20 @@ elif nav_selection == "⚙️ Planning Preferences":
 
         p_short = st.text_area("Short-term objectives (3–6 months)", value=current_profile.short_term_objectives or "")
         p_long = st.text_area("Long-term vision (1–3 years)", value=current_profile.long_term_objectives or "")
-        p_tz = st.text_input("Timezone", value=current_profile.timezone or "UTC")
+        # IANA names only, so the timeline's current-time highlight resolves correctly.
+        tz_options = sorted(z for z in available_timezones() if "/" in z) + ["UTC"]
+        resolved_tz = str(resolve_timezone(current_profile.timezone))
+        if resolved_tz not in tz_options:
+            # Unrecognized legacy value: keep it as the default rather than silently switching to UTC.
+            resolved_tz = current_profile.timezone or "UTC"
+            if resolved_tz not in tz_options:
+                tz_options.insert(0, resolved_tz)
+        p_tz = st.selectbox(
+            "Timezone",
+            tz_options,
+            index=tz_options.index(resolved_tz),
+            help="Used to highlight the current time in your Daily Schedule.",
+        )
 
         if st.button("Save Profile", type="primary"):
             try:

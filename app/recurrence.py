@@ -633,6 +633,53 @@ def generate_occurrences(
         conn.close()
 
 
+def existing_timed_items_on(target_date: date, db_path=None) -> list[dict]:
+    """Timed activities on a date, including recurring ones not generated yet.
+
+    Read-only: unlike generate_occurrences(), nothing is written. Skipped
+    occurrences and inactive tasks are excluded. Each item has task_id,
+    title, start, and end (HH:MM, end may be None).
+    """
+    iso = target_date.isoformat()
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT o.task_id, t.title, o.start_time, o.end_time
+            FROM task_occurrences AS o JOIN tasks AS t ON t.id = o.task_id
+            WHERE o.scheduled_date = ? AND t.is_active = 1 AND o.status != 'skipped'
+            """,
+            (iso,),
+        ).fetchall()
+        covered = {
+            r["task_id"]
+            for r in conn.execute(
+                "SELECT task_id FROM task_occurrences WHERE scheduled_date = ? OR original_date = ?",
+                (iso, iso),
+            ).fetchall()
+        }
+        tasks = [task_from_row(r) for r in conn.execute("SELECT * FROM tasks WHERE is_active = 1").fetchall()]
+    finally:
+        conn.close()
+
+    items = [
+        {"task_id": r["task_id"], "title": r["title"], "start": r["start_time"], "end": r["end_time"]}
+        for r in rows
+    ]
+    for t in tasks:
+        if t.id in covered:
+            continue
+        on_day = occurs_on_date(t, target_date) if t.task_type == "recurring" else t.start_date == iso
+        if on_day:
+            items.append({
+                "task_id": t.id,
+                "title": t.title,
+                "start": t.preferred_time,
+                "end": calculate_end_time(t.preferred_time, t.estimated_minutes),
+            })
+    return items
+
+
 def get_occurrences(
     target_date: date,
     db_path=None,

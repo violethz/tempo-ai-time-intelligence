@@ -7,8 +7,10 @@ consistently across Daily Schedule, Smart Planner, and AI Planner.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+import re
+from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from app.models import PlanningPreferences
 from app.optimizer import (
@@ -18,6 +20,7 @@ from app.optimizer import (
     _time_to_minutes,
 )
 from app.profiles import get_availability_windows, get_preferences
+from app.recurrence import existing_timed_items_on
 
 
 def compute_gap_free_intervals(
@@ -698,7 +701,73 @@ def get_daily_schedule_view_items(
 
     scheduled_occs.sort(key=lambda x: x["start_m"])
 
+    buffer_pref = prefs.preferred_transition_buffer or 0
+    day_end_m = bed_m if bed_m > wake_m else bed_m + 1440
+
+    def add_gap_items(gap_s: int, gap_e: int, after_activity: bool) -> None:
+        """Classify a waking-time gap into transition buffer and unallocated time."""
+        gap_s = max(gap_s, wake_m)
+        gap_e = min(gap_e, day_end_m)
+        if gap_e <= gap_s:
+            return
+        for f_s, f_e in compute_gap_free_intervals(gap_s, gap_e, routine_occupied):
+            free_dur = f_e - f_s
+            if free_dur < 5:
+                continue
+
+            # Determine if transition buffer is needed:
+            # Only add buffer if immediately following a non-break activity
+            # and not already satisfied by an existing routine or break (Requirement 3)
+            buffer_needed = 0
+            if buffer_pref > 0:
+                if after_activity and abs(f_s - gap_s) <= 2:
+                    buffer_needed = buffer_pref
+                else:
+                    # Preceded by a routine or break; check if routine duration already satisfies separation
+                    preceding_routine = next(
+                        (r for r in routine_occupied if abs(r[1] - f_s) <= 2),
+                        None,
+                    )
+                    if preceding_routine:
+                        r_dur = preceding_routine[1] - preceding_routine[0]
+                        if r_dur < buffer_pref:
+                            buffer_needed = buffer_pref - r_dur
+
+            buf_len = min(free_dur, buffer_needed)
+            if buf_len > 0:
+                items.append({
+                    "type": "buffer",
+                    "time_str": f"{_minutes_to_time(f_s)}–{_minutes_to_time(f_s + buf_len)}",
+                    "title": "Transition Buffer",
+                    "subtitle": f"{buf_len} min",
+                    "bar_color": "#64748b",
+                    "sort_m": f_s + 0.05,
+                    "start_m": f_s,
+                    "end_m": f_s + buf_len,
+                    "is_routine": True,
+                    "duration_minutes": buf_len,
+                })
+            rem_s = f_s + buf_len
+            rem_dur = f_e - rem_s
+            if rem_dur >= 5:
+                items.append({
+                    "type": "unallocated",
+                    "time_str": f"{_minutes_to_time(rem_s)}–{_minutes_to_time(f_e)}",
+                    "title": "Unallocated Time",
+                    "subtitle": f"{rem_dur} min",
+                    "bar_color": "#6b7280",
+                    "sort_m": rem_s + 0.05,
+                    "start_m": rem_s,
+                    "end_m": f_e,
+                    "is_routine": True,
+                    "duration_minutes": rem_dur,
+                })
+
+    # Free time between waking up and the first activity (or bedtime).
+    add_gap_items(wake_m, scheduled_occs[0]["start_m"] if scheduled_occs else day_end_m, after_activity=False)
+
     # Insert activities, buffers, and unallocated time (Exercise 04 & 05)
+    running_end = None
     for i, act in enumerate(scheduled_occs):
         row = act["occurrence"]
         is_fixed = bool(row.get("is_fixed", False))
@@ -724,7 +793,7 @@ def get_daily_schedule_view_items(
             bar_color = "#f59e0b"  # Orange
             item_type = "fixed"
         else:
-            subtitle = f"{dur_display} · Flexible Activity"
+            subtitle = dur_display  # the blue bar and legend already mark it as flexible
             bar_color = "#3b82f6"  # Blue
             item_type = "activity"
 
@@ -753,79 +822,14 @@ def get_daily_schedule_view_items(
             "notes": row.get("notes"),
         })
 
-        # Gap classification between consecutive activities (Exercise 05 & Prompt 10)
-        if i < len(scheduled_occs) - 1:
-            next_act = scheduled_occs[i + 1]
-            gap_s = act["end_m"]
-            gap_e = next_act["start_m"]
-            if gap_e > gap_s:
-                free_intervals = compute_gap_free_intervals(gap_s, gap_e, routine_occupied)
-                buffer_pref = prefs.preferred_transition_buffer or 0
-
-                for f_s, f_e in free_intervals:
-                    free_dur = f_e - f_s
-                    if free_dur < 5:
-                        continue
-
-                    # Determine if transition buffer is needed:
-                    # Only add buffer if immediately following a non-break activity
-                    # and not already satisfied by an existing routine or break (Requirement 3)
-                    buffer_needed = 0
-                    if buffer_pref > 0:
-                        if abs(f_s - gap_s) <= 2 and not is_break_task:
-                            buffer_needed = buffer_pref
-                        else:
-                            # Preceded by a routine or break; check if routine duration already satisfies separation
-                            preceding_routine = next(
-                                (r for r in routine_occupied if abs(r[1] - f_s) <= 2),
-                                None,
-                            )
-                            if preceding_routine:
-                                r_dur = preceding_routine[1] - preceding_routine[0]
-                                if r_dur < buffer_pref:
-                                    buffer_needed = buffer_pref - r_dur
-
-                    if buffer_needed > 0:
-                        buf_len = min(free_dur, buffer_needed)
-                        items.append({
-                            "type": "buffer",
-                            "time_str": f"{_minutes_to_time(f_s)}–{_minutes_to_time(f_s + buf_len)}",
-                            "title": "Transition Buffer",
-                            "subtitle": f"{buf_len} min",
-                            "bar_color": "#64748b",
-                            "sort_m": f_s + 0.05,
-                            "start_m": f_s,
-                            "end_m": f_s + buf_len,
-                            "is_routine": True,
-                            "duration_minutes": buf_len,
-                        })
-                        rem_dur = free_dur - buf_len
-                        if rem_dur >= 5:
-                            items.append({
-                                "type": "unallocated",
-                                "time_str": f"{_minutes_to_time(f_s + buf_len)}–{_minutes_to_time(f_e)}",
-                                "title": "Unallocated Time",
-                                "subtitle": f"{rem_dur} min",
-                                "bar_color": "#475569",
-                                "sort_m": f_s + buf_len + 0.05,
-                                "start_m": f_s + buf_len,
-                                "end_m": f_e,
-                                "is_routine": True,
-                                "duration_minutes": rem_dur,
-                            })
-                    else:
-                        items.append({
-                            "type": "unallocated",
-                            "time_str": f"{_minutes_to_time(f_s)}–{_minutes_to_time(f_e)}",
-                            "title": "Unallocated Time",
-                            "subtitle": f"{free_dur} min",
-                            "bar_color": "#475569",
-                            "sort_m": f_s + 0.05,
-                            "start_m": f_s,
-                            "end_m": f_e,
-                            "is_routine": True,
-                            "duration_minutes": free_dur,
-                        })
+        # Gap classification after this activity (Exercise 05 & Prompt 10).
+        # Cross-midnight activities end on the next day; overlapping activities
+        # use the latest end so no free time is reported inside them.
+        act_end = act["end_m"] if act["end_m"] > act["start_m"] else act["end_m"] + 1440
+        ends_last = running_end is None or act_end >= running_end
+        running_end = act_end if running_end is None else max(running_end, act_end)
+        next_start = scheduled_occs[i + 1]["start_m"] if i < len(scheduled_occs) - 1 else day_end_m
+        add_gap_items(running_end, next_start, after_activity=ends_last and not is_break_task)
 
     items.sort(key=lambda x: x["sort_m"])
     return items
@@ -836,40 +840,148 @@ def is_current_activity(
     selected_date: date,
     now_dt: datetime,
 ) -> bool:
-    """Determine if a timeline item represents the currently active scheduled activity.
+    """Return True if now_dt falls inside the item's time interval on selected_date.
+
+    The highlight shows where you are in the day, so it is independent of
+    completion status: completed and skipped activities are highlighted too.
 
     Conditions:
-    1. selected_date must match now_dt.date() (only highlighted when viewing today).
-    2. Only routine activities (meals, shower, custom) and pending scheduled tasks
-       (flexible activity, fixed activity, break) are eligible.
-    3. Completed and skipped tasks are never highlighted as current.
-    4. Instantaneous markers, transition buffers, unallocated time, and sleep blocks are never active.
-    5. Current minute must fall strictly within [start_m, end_m).
+    1. selected_date must match now_dt.date() (only today's schedule).
+    2. Routines (meals, shower, custom), activities (flexible, fixed, break),
+       transition buffers, and unallocated time are eligible. Instantaneous
+       markers (wake up, bedtime) are not.
+    3. The current minute must fall within [start_m, end_m). Intervals that
+       cross midnight count until midnight on selected_date.
     """
     if selected_date != now_dt.date():
         return False
 
-    itype = item.get("type", "")
-    status = item.get("status", "pending")
-
-    # Filter eligible item types
-    if itype in ("activity", "fixed", "break"):
-        if status in ("completed", "skipped"):
-            return False
-    elif itype in ("routine_personal", "routine_meal", "routine_custom"):
-        # Protected routine activities are eligible
-        pass
-    else:
-        # Markers, buffers, unallocated time, sleep blocks are not eligible
+    if item.get("type", "") not in CURRENT_ELIGIBLE_TYPES:
         return False
 
     start_m = item.get("start_m")
     end_m = item.get("end_m")
-    if start_m is None or end_m is None or end_m <= start_m:
+    if start_m is None or end_m is None:
+        return False
+    if end_m < start_m:
+        end_m += 1440  # crosses midnight
+    if end_m <= start_m:
         return False
 
     cur_m = now_dt.hour * 60 + now_dt.minute
     return start_m <= cur_m < end_m
+
+
+# Which item wins when several intervals contain "now": activities over
+# routines over free time. Ties go to the later-starting (more specific) item.
+CURRENT_PRIORITY = {
+    "activity": 3, "fixed": 3, "break": 3,
+    "routine_personal": 2, "routine_meal": 2, "routine_custom": 2,
+    "buffer": 1, "unallocated": 1,
+}
+CURRENT_ELIGIBLE_TYPES = frozenset(CURRENT_PRIORITY)
+
+
+def find_current_item_index(
+    items: list[dict[str, Any]],
+    selected_date: date,
+    now_dt: datetime,
+) -> int | None:
+    """Index of the single timeline item to highlight as NOW, or None."""
+    best = None
+    best_key = None
+    for idx, item in enumerate(items):
+        if not is_current_activity(item, selected_date, now_dt):
+            continue
+        key = (CURRENT_PRIORITY[item["type"]], item.get("start_m", 0))
+        if best_key is None or key > best_key:
+            best, best_key = idx, key
+    return best
+
+
+def resolve_timezone(tz_name: str | None) -> tzinfo:
+    """Resolve a user's configured timezone to a tzinfo.
+
+    Accepts IANA names ("Asia/Seoul"). Free-text values saved by older
+    versions (e.g. "Korea Time - Seoul") are matched by city name. If nothing
+    matches, falls back to the machine's local timezone (the same clock used
+    for stored timestamps), never silently to UTC.
+    """
+    name = (tz_name or "").strip()
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+        cities = {z.rsplit("/", 1)[-1].replace("_", " ").lower(): z for z in available_timezones() if "/" in z}
+        words = [w for w in re.split(r"[^A-Za-z_]+", name) if len(w) >= 3]
+        for size in (2, 1):  # prefer two-word cities ("New York") over single words
+            for i in range(len(words) - size + 1):
+                candidate = " ".join(words[i:i + size]).replace("_", " ").lower()
+                if candidate in cities:
+                    return ZoneInfo(cities[candidate])
+    return datetime.now().astimezone().tzinfo
+
+
+def now_in_timezone(tz_name: str | None) -> datetime:
+    """Current time in the user's configured timezone."""
+    return datetime.now(resolve_timezone(tz_name))
+
+
+def find_slot_conflicts(
+    target_date: date,
+    start_time: str,
+    duration_minutes: int,
+    prefs: PlanningPreferences | None = None,
+    db_path=None,
+) -> list[str]:
+    """Human-readable conflicts for a proposed slot. Read-only.
+
+    Checks existing activities on target_date (including recurring ones not
+    generated yet), routine blocks and unavailable windows from Planning
+    Preferences, and the waking window.
+    """
+    if prefs is None:
+        prefs = get_preferences(db_path=db_path)
+    s = _time_to_minutes(start_time)
+    e = s + duration_minutes
+    end_str = _minutes_to_time(e)
+    conflicts: list[str] = []
+
+    for item in existing_timed_items_on(target_date, db_path=db_path):
+        if not item["start"] or not item["end"]:
+            continue
+        o_s = _time_to_minutes(item["start"])
+        o_e = _time_to_minutes(item["end"])
+        if o_e <= o_s:
+            o_e += 1440
+        if _intervals_overlap(s, e, o_s, o_e):
+            conflicts.append(f"Overlaps '{item['title']}' ({item['start']}–{item['end']}).")
+
+    blocks = [
+        ("Lunch", prefs.lunch_start_time, prefs.lunch_duration_minutes),
+        ("Dinner", prefs.dinner_start_time, prefs.dinner_duration_minutes),
+        ("Shower", prefs.shower_start_time, prefs.shower_duration_minutes),
+    ] + [(cr.get("title", "Routine"), cr.get("start_time"), cr.get("duration_minutes")) for cr in (prefs.custom_routines or [])]
+    for label, b_start, b_dur in blocks:
+        if b_start and b_dur:
+            b_s = _time_to_minutes(b_start)
+            if _intervals_overlap(s, e, b_s, b_s + b_dur):
+                conflicts.append(f"Overlaps your {label} routine ({b_start}–{_minutes_to_time(b_s + b_dur)}).")
+
+    for w in get_availability_windows(db_path=db_path):
+        if w.weekday == target_date.weekday() and not w.is_available:
+            if _intervals_overlap(s, e, _time_to_minutes(w.start_time), _time_to_minutes(w.end_time)):
+                conflicts.append(f"Falls in an unavailable window ({w.start_time}–{w.end_time}).")
+
+    wake_m = _time_to_minutes(prefs.wake_up_time or "07:00")
+    bed_m = _time_to_minutes(prefs.bedtime or "23:00")
+    day_end = bed_m if bed_m > wake_m else bed_m + 1440
+    if not (wake_m <= s and e <= day_end):
+        conflicts.append(
+            f"{start_time}–{end_str} is outside your waking hours ({prefs.wake_up_time}–{prefs.bedtime})."
+        )
+    return conflicts
 
 
 def compute_day_time_accounting(

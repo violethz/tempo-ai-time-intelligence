@@ -30,9 +30,9 @@ from typing import Any, Iterable
 from app.database import get_connection
 from app.models import PlanningPreferences, Task, TaskCreate, task_from_row
 from app.profiles import get_preferences, validate_preferences, write_preferences
-from app.recurrence import calculate_end_time, occurs_on_date
+from app.recurrence import calculate_end_time, existing_timed_items_on
 from app.scheduling import _intervals_overlap, _time_to_minutes
-from app.tasks import PRIORITIES, get_task, insert_task, list_tasks, update_task
+from app.tasks import PRIORITIES, get_task, insert_task, update_task
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -472,42 +472,6 @@ def _applicable_dates(req: RoutineRequest) -> list[date]:
     return days
 
 
-def _existing_items_on(day: date, tasks: list[Task], conn) -> list[dict[str, Any]]:
-    """Existing timed activities on a date, without writing occurrences."""
-    iso = day.isoformat()
-    rows = conn.execute(
-        """
-        SELECT o.task_id, t.title, o.start_time, o.end_time
-        FROM task_occurrences AS o JOIN tasks AS t ON t.id = o.task_id
-        WHERE o.scheduled_date = ? AND t.is_active = 1 AND o.status != 'skipped'
-        """,
-        (iso,),
-    ).fetchall()
-    items = [
-        {"task_id": r["task_id"], "title": r["title"], "start": r["start_time"], "end": r["end_time"]}
-        for r in rows
-    ]
-    covered = {
-        r["task_id"]
-        for r in conn.execute(
-            "SELECT task_id FROM task_occurrences WHERE scheduled_date = ? OR original_date = ?",
-            (iso, iso),
-        ).fetchall()
-    }
-    for t in tasks:
-        if t.id in covered:
-            continue
-        on_day = occurs_on_date(t, day) if t.task_type == "recurring" else t.start_date == iso
-        if on_day:
-            items.append({
-                "task_id": t.id,
-                "title": t.title,
-                "start": t.preferred_time,
-                "end": calculate_end_time(t.preferred_time, t.estimated_minutes),
-            })
-    return items
-
-
 def _preference_value(prefs: PlanningPreferences, kind: str) -> tuple[str | None, int | None]:
     if kind == "wake":
         return prefs.wake_up_time, None
@@ -604,12 +568,7 @@ def build_application_plan(
 
     # 2. Activities -> tasks, skipping duplicates of routine blocks and tasks.
     dates = _applicable_dates(req)
-    existing_tasks = list_tasks(db_path=db_path)
-    conn = get_connection(db_path)
-    try:
-        existing_by_date = {d: _existing_items_on(d, existing_tasks, conn) for d in dates}
-    finally:
-        conn.close()
+    existing_by_date = {d: existing_timed_items_on(d, db_path=db_path) for d in dates}
 
     recurrences = _recurrences(req)
     candidates: list[RoutineActivity] = []
