@@ -188,6 +188,48 @@ CREATE TABLE IF NOT EXISTS daily_wellbeing_checks (
 
 CREATE INDEX IF NOT EXISTS idx_wellbeing_checks_date
     ON daily_wellbeing_checks (check_date);
+
+-- Routine Template Library (Part 10G)
+CREATE TABLE IF NOT EXISTS routine_templates (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
+    description TEXT,
+    activities  TEXT    NOT NULL DEFAULT '[]', -- JSON list of activities
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS applied_routines (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_key       TEXT    NOT NULL,   -- "builtin:<slug>" or "custom:<id>"
+    name               TEXT    NOT NULL CHECK (length(trim(name)) > 0),
+    repeat_mode        TEXT    NOT NULL CHECK (repeat_mode IN ('today', 'daily', 'weekdays', 'custom')),
+    weekdays           TEXT    NOT NULL DEFAULT '[]', -- JSON list of ints 0-6 (custom mode)
+    start_date         TEXT    NOT NULL,   -- YYYY-MM-DD
+    end_date           TEXT,               -- YYYY-MM-DD
+    status             TEXT    NOT NULL DEFAULT 'active'
+                               CHECK (status IN ('active', 'paused', 'removed')),
+    paused_from        TEXT,               -- YYYY-MM-DD
+    paused_until       TEXT,               -- optional automatic resume date
+    resume_snapshot    TEXT,               -- JSON task data used to resume
+    activities         TEXT    NOT NULL DEFAULT '[]', -- JSON snapshot as applied
+    preferences_backup TEXT,               -- JSON prefs before approved changes (undo)
+    applied_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    removed_at         TEXT
+);
+
+-- Which tasks originated from which applied routine.
+CREATE TABLE IF NOT EXISTS applied_routine_tasks (
+    applied_routine_id INTEGER NOT NULL,
+    task_id            INTEGER NOT NULL,
+    PRIMARY KEY (applied_routine_id, task_id),
+    FOREIGN KEY (applied_routine_id) REFERENCES applied_routines (id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_applied_routine_tasks_task
+    ON applied_routine_tasks (task_id);
 """
 
 DEFAULT_WELLBEING_ITEMS = [

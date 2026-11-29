@@ -4,6 +4,7 @@ Run with:
     python -m streamlit run app/main.py
 """
 
+import pandas as pd
 import streamlit as st
 import sys
 from datetime import date, datetime, time, timedelta
@@ -74,6 +75,28 @@ from app.profiles import (
     save_profile,
 )
 from app.recurrence import generate_occurrences, get_occurrences
+from app.routines import (
+    KIND_LABELS,
+    REPEAT_LABELS,
+    WEEKDAY_SHORT,
+    RoutineActivity,
+    RoutineRequest,
+    apply_routine,
+    build_application_plan,
+    delete_my_template,
+    get_applied_routine,
+    get_current_routine_tasks,
+    list_applied_routines,
+    list_templates,
+    pause_routine,
+    remove_routine,
+    rename_applied_routine,
+    resume_due_routines,
+    resume_routine,
+    save_my_template,
+    undo_apply,
+    update_routine_activity,
+)
 from app.scheduling import (
     ScheduleProposal,
     apply_proposals,
@@ -115,6 +138,8 @@ st.set_page_config(page_title="Tempo - Personal AI Time Manager", layout="wide")
 
 # Ensure database tables and incremental migrations are up to date
 initialize_database()
+# Resume paused routines whose user-chosen resume date has arrived
+resume_due_routines()
 
 st.title("Tempo")
 st.caption("Your personal AI time manager")
@@ -127,7 +152,7 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
-nav_options = ["📅 Daily Schedule", "⚙️ Planning Preferences", "🧠 Smart Planner", "✨ AI Planner"]
+nav_options = ["📅 Daily Schedule", "⚙️ Planning Preferences", "📚 Routine Templates", "🧠 Smart Planner", "✨ AI Planner"]
 default_nav_idx = 0
 if "nav_selection_override" in st.session_state:
     override_val = st.session_state.pop("nav_selection_override")
@@ -2000,6 +2025,362 @@ elif nav_selection == "⚙️ Planning Preferences":
                     st.error(str(exc))
 
         render_save_confirmation("wellbeing_add")
+
+
+# ===========================================================================
+# PAGE: ROUTINE TEMPLATES (Part 10G)
+# ===========================================================================
+elif nav_selection == "📚 Routine Templates":
+    st.header("📚 Routine Templates")
+    st.caption(
+        "Find a routine that fits the life you want to live. Templates are illustrative "
+        "starting points, not verified schedules of specific people."
+    )
+
+    templates = list_templates()
+    if not any(t["key"] == st.session_state.get("rt_selected") for t in templates):
+        st.session_state["rt_selected"] = templates[0]["key"]
+    selected_key = st.session_state["rt_selected"]
+
+    def render_template_cards(items: list[dict[str, Any]]) -> None:
+        cols = st.columns(3)
+        for i, t in enumerate(items):
+            with cols[i % 3], st.container(border=True):
+                is_sel = t["key"] == selected_key
+                check = " :green[:material/check_circle:]" if is_sel else ""
+                st.markdown(f"{t['icon']} **{t['name']}**{check}")
+                st.caption(t["description"])
+                b1, b2 = st.columns([3, 1]) if not t["builtin"] else (st.container(), None)
+                if b1.button("Selected" if is_sel else "Preview", key=f"rt_pick_{t['key']}",
+                             disabled=is_sel, width="stretch"):
+                    st.session_state["rt_selected"] = t["key"]
+                    st.rerun()
+                if b2 is not None and b2.button("", key=f"rt_del_{t['key']}", icon=":material/delete:",
+                                                help="Delete this saved template (applied routines are kept)"):
+                    delete_my_template(t["id"])
+                    set_save_confirmation("routine_templates", "Template deleted successfully.")
+                    st.rerun()
+
+    render_template_cards([t for t in templates if t["builtin"]])
+    my_templates = [t for t in templates if not t["builtin"]]
+    if my_templates:
+        st.markdown("#### My Templates")
+        render_template_cards(my_templates)
+    render_save_confirmation("routine_templates")
+
+    # -----------------------------------------------------------------------
+    # Preview & customize
+    # -----------------------------------------------------------------------
+    template = next(t for t in templates if t["key"] == selected_key)
+    st.divider()
+    st.subheader(f"{template['name']} — Preview")
+    st.caption(
+        "Select the activities you want and adjust names, times, durations, and priorities. "
+        "Wake-up, bedtime, lunch, and dinner map onto your Planning Preferences instead of becoming tasks."
+    )
+
+    kind_by_label = {v: k for k, v in KIND_LABELS.items()}
+    editor_df = pd.DataFrame([
+        {
+            "Include": True,
+            "Time": datetime.strptime(a["start_time"], "%H:%M").time(),
+            "Activity": a["name"],
+            "Minutes": a.get("duration_minutes"),
+            "Category": a.get("category"),
+            "Priority": a.get("priority", "medium"),
+            "Fixed": bool(a.get("is_fixed")),
+            "Type": KIND_LABELS[a.get("kind", "activity")],
+        }
+        for a in template["activities"]
+    ])
+    edited_df = st.data_editor(
+        editor_df,
+        key=f"rt_editor_{selected_key}",
+        hide_index=True,
+        width="stretch",
+        num_rows="dynamic",
+        column_config={
+            "Include": st.column_config.CheckboxColumn("✓", width="small", default=True),
+            "Time": st.column_config.TimeColumn("Time", format="HH:mm", step=300, required=True),
+            "Activity": st.column_config.TextColumn("Activity", required=True),
+            "Minutes": st.column_config.NumberColumn("Minutes", min_value=1, max_value=1440, step=5),
+            "Category": st.column_config.TextColumn("Category"),
+            "Priority": st.column_config.SelectboxColumn("Priority", options=["low", "medium", "high"], default="medium"),
+            "Fixed": st.column_config.CheckboxColumn("🔒 Fixed", help="Fixed activities are never moved by the Smart Planner", default=False),
+            "Type": st.column_config.SelectboxColumn("Type", options=list(KIND_LABELS.values()), default="Activity"),
+        },
+    )
+
+    def _cell(value):
+        return None if value is None or (not isinstance(value, (list, dict)) and pd.isna(value)) else value
+
+    rt_activities = []
+    for row in edited_df.to_dict("records"):
+        name = _cell(row.get("Activity"))
+        if not name or not str(name).strip():
+            continue
+        t_val = _cell(row.get("Time"))
+        minutes = _cell(row.get("Minutes"))
+        rt_activities.append(RoutineActivity(
+            name=str(name).strip(),
+            start_time=t_val.strftime("%H:%M") if t_val is not None else "",
+            duration_minutes=int(minutes) if minutes is not None else None,
+            category=_cell(row.get("Category")),
+            priority=_cell(row.get("Priority")) or "medium",
+            is_fixed=bool(_cell(row.get("Fixed"))),
+            kind=kind_by_label.get(_cell(row.get("Type")) or "Activity", "activity"),
+            include=bool(_cell(row.get("Include"))),
+        ))
+
+    rt_name = st.text_input("Routine name", value=template["name"], key=f"rt_name_{selected_key}")
+    repeat_mode = st.radio(
+        "Apply routine to", list(REPEAT_LABELS), format_func=REPEAT_LABELS.get,
+        index=2, horizontal=True, key="rt_repeat",
+    )
+    rt_weekdays: list[int] = []
+    if repeat_mode == "custom":
+        rt_weekdays = st.pills(
+            "Days", list(range(7)), format_func=lambda d: WEEKDAY_SHORT[d],
+            selection_mode="multi", default=[0, 2, 4], key="rt_days",
+        ) or []
+    dc1, dc2, _dc3 = st.columns([1, 1, 2])
+    rt_start = dc1.date_input("Date" if repeat_mode == "today" else "Start date", value=date.today(), key="rt_start")
+    rt_end = None
+    if repeat_mode != "today":
+        with dc2:
+            if st.toggle("Set end date", key="rt_has_end"):
+                rt_end = st.date_input("End date", value=rt_start + timedelta(days=30), key="rt_end")
+
+    rt_request = RoutineRequest(
+        template_key=selected_key,
+        name=rt_name,
+        activities=rt_activities,
+        repeat_mode=repeat_mode,
+        weekdays=list(rt_weekdays),
+        start_date=rt_start,
+        end_date=rt_end,
+    )
+
+    plan = None
+    try:
+        # First pass lists preference changes; approvals then shape the real plan.
+        base_plan = build_application_plan(rt_request)
+        pref_key = lambda c: f"rt_pref_{selected_key}_{c.key}"  # noqa: E731
+        approved = {
+            c.key for c in base_plan.preference_changes
+            if st.session_state.get(pref_key(c), not c.overwrites)
+        }
+        plan = build_application_plan(rt_request, approved)
+    except ValueError as exc:
+        st.error(str(exc))
+
+    if plan is not None:
+        if plan.preference_changes:
+            st.markdown("**Planning Preferences**")
+            st.caption("Your existing settings are kept unless you approve a change here.")
+            for c in plan.preference_changes:
+                verb = "Update" if c.overwrites else "Set"
+                current = c.current or "not set"
+                st.checkbox(
+                    f"{verb} {c.label.lower()}: {current} → {c.proposed}",
+                    value=not c.overwrites,
+                    key=pref_key(c),
+                )
+
+        st.markdown(
+            f"**{plan.activity_count} activities** will be added as **{len(plan.tasks)} task(s)** · "
+            f"{REPEAT_LABELS[repeat_mode] if repeat_mode != 'custom' else ', '.join(WEEKDAY_SHORT[d] for d in sorted(rt_weekdays))}"
+            f" · from {rt_start:%b %d, %Y}" + (f" to {rt_end:%b %d, %Y}" if rt_end else "")
+        )
+        for a, reason in plan.skipped:
+            st.caption(f"⏭️ {a.name} — {reason}")
+
+        ack_conflicts = True
+        if plan.conflicts:
+            st.warning("**Scheduling conflicts found**\n\n" + "\n".join(f"- {c}" for c in plan.conflicts))
+            ack_conflicts = st.checkbox("I reviewed these conflicts and want to apply anyway", key="rt_ack_conflicts")
+
+        allow_dup = True
+        if plan.duplicate_of:
+            d = plan.duplicate_of
+            st.warning(
+                f"**{d['name']}** is already applied ({d['repeat_label']}, from {d['start_date']}). "
+                "Applying it again may duplicate activities."
+            )
+            allow_dup = st.checkbox("Apply it again anyway", key="rt_allow_dup")
+
+        if st.button("Apply Selected Routine", type="primary", width="stretch",
+                     disabled=not (ack_conflicts and allow_dup) or (not plan.tasks and not approved)):
+            try:
+                rid = apply_routine(
+                    rt_request, approved,
+                    acknowledge_conflicts=ack_conflicts, allow_duplicate=allow_dup,
+                )
+                st.session_state["rt_last_applied"] = rid
+                set_save_confirmation("routine_apply", "Routine applied successfully. It now appears in your Daily Schedule.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+        render_save_confirmation("routine_apply")
+        last_id = st.session_state.get("rt_last_applied")
+        last = get_applied_routine(last_id) if last_id else None
+        if last and not last["has_history"]:
+            if st.button(f"Undo applying “{last['name']}”", icon=":material/undo:", key="rt_undo_last"):
+                undo_apply(last_id)
+                st.session_state.pop("rt_last_applied", None)
+                set_save_confirmation("routine_apply", "Routine application undone.")
+                st.rerun()
+
+    with st.expander("Save as My Template"):
+        mt_name = st.text_input("Template name", value=f"My {template['name']}" if template["builtin"] else template["name"],
+                                key=f"rt_mt_name_{selected_key}")
+        mt_desc = st.text_input("Description (optional)", key=f"rt_mt_desc_{selected_key}")
+        mt_overwrite = st.checkbox("Replace an existing template with the same name", key=f"rt_mt_over_{selected_key}")
+        if st.button("Save Template", key=f"rt_mt_save_{selected_key}"):
+            try:
+                new_key = save_my_template(mt_name, rt_activities, description=mt_desc or None, overwrite=mt_overwrite)
+                st.session_state["rt_selected"] = new_key
+                set_save_confirmation("my_template", "Template saved successfully.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        render_save_confirmation("my_template")
+
+    # -----------------------------------------------------------------------
+    # Applied routine management
+    # -----------------------------------------------------------------------
+    st.divider()
+    ar_h1, ar_h2 = st.columns([3, 1], vertical_alignment="bottom")
+    ar_h1.subheader("Applied Routines")
+    show_removed = ar_h2.toggle("Show removed", key="rt_show_removed")
+    render_save_confirmation("routine_manage")
+
+    applied = list_applied_routines(include_removed=show_removed)
+    if not applied:
+        st.info("No routines applied yet. Preview a template above and apply it.")
+
+    STATUS_BADGES = {
+        "active": ":green-badge[Active]",
+        "paused": ":orange-badge[Paused]",
+        "removed": ":gray-badge[Removed]",
+    }
+    for r in applied:
+        rid = r["id"]
+        with st.container(border=True):
+            info_col, act_col = st.columns([3, 2], vertical_alignment="center")
+            with info_col:
+                st.markdown(f"**{r['name']}** {STATUS_BADGES[r['status']]}")
+                if r["repeat_mode"] == "today":
+                    period = r["start_date"]
+                else:
+                    period = f"{r['start_date']} → {r['end_date'] or 'ongoing'}"
+                st.caption(
+                    f"{r['repeat_label']} · {period} · {len(r['task_ids'])} linked task(s) · "
+                    f"{r['completed_count']} completed"
+                )
+                if r["status"] == "paused":
+                    resume_note = f" · resumes automatically on {r['paused_until']}" if r["paused_until"] else ""
+                    st.caption(f"⏸️ Paused since {r['paused_from']}{resume_note}")
+
+            with act_col, st.container(horizontal=True):
+                if r["status"] == "active" and r["repeat_mode"] != "today":
+                    with st.popover("Pause", icon=":material/pause:"):
+                        st.caption("Future pending activities are removed. Completed history is kept.")
+                        auto = st.toggle("Resume automatically", key=f"rt_auto_{rid}")
+                        resume_on = None
+                        if auto:
+                            resume_on = st.date_input("Resume on", value=date.today() + timedelta(days=7), key=f"rt_resume_on_{rid}")
+                        if st.button("Pause routine", key=f"rt_pause_{rid}", type="primary"):
+                            try:
+                                pause_routine(rid, resume_on=resume_on)
+                                set_save_confirmation("routine_manage", f"“{r['name']}” paused successfully.")
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+                if r["status"] == "paused":
+                    if st.button("Resume", key=f"rt_resume_{rid}", icon=":material/play_arrow:"):
+                        try:
+                            resume_routine(rid)
+                            set_save_confirmation("routine_manage", f"“{r['name']}” resumed successfully.")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+                if r["status"] != "removed":
+                    with st.popover("Remove", icon=":material/delete:"):
+                        st.caption(
+                            "Removes this routine's activities from today onward. Past and completed "
+                            "activities and your other tasks are kept."
+                        )
+                        if st.button("Remove routine", key=f"rt_remove_{rid}", type="primary"):
+                            remove_routine(rid)
+                            set_save_confirmation("routine_manage", f"“{r['name']}” removed successfully.")
+                            st.rerun()
+                if r["status"] != "removed" and not r["has_history"]:
+                    if st.button("Undo", key=f"rt_undo_{rid}", icon=":material/undo:",
+                                 help="Delete everything this routine created and restore changed preferences"):
+                        undo_apply(rid)
+                        set_save_confirmation("routine_manage", f"“{r['name']}” undone successfully.")
+                        st.rerun()
+
+            if r["status"] == "active":
+                with st.expander("Edit routine"):
+                    new_name = st.text_input("Routine name", value=r["name"], key=f"rt_rename_{rid}")
+                    current_tasks = get_current_routine_tasks(rid)
+                    edit_df = pd.DataFrame([
+                        {
+                            "task_id": t.id,
+                            "Time": datetime.strptime(t.preferred_time, "%H:%M").time() if t.preferred_time else None,
+                            "Activity": t.title,
+                            "Minutes": t.estimated_minutes,
+                            "Priority": t.priority,
+                            "Fixed": bool(t.is_fixed),
+                            "Repeats": WEEKDAY_SHORT[t.recurrence_weekday] if t.recurrence_rule == "weekly" else t.recurrence_rule.replace("none", "once"),
+                        }
+                        for t in current_tasks
+                    ])
+                    if current_tasks:
+                        edited_tasks = st.data_editor(
+                            edit_df,
+                            key=f"rt_edit_tasks_{rid}",
+                            hide_index=True,
+                            width="stretch",
+                            disabled=["task_id", "Repeats"],
+                            column_order=["Time", "Activity", "Minutes", "Priority", "Fixed", "Repeats"],
+                            column_config={
+                                "Time": st.column_config.TimeColumn("Time", format="HH:mm", step=300, required=True),
+                                "Activity": st.column_config.TextColumn("Activity", required=True),
+                                "Minutes": st.column_config.NumberColumn("Minutes", min_value=1, max_value=1440, step=5, required=True),
+                                "Priority": st.column_config.SelectboxColumn("Priority", options=["low", "medium", "high"], required=True),
+                                "Fixed": st.column_config.CheckboxColumn("🔒 Fixed"),
+                            },
+                        )
+                    if st.button("Save Routine Changes", key=f"rt_save_edit_{rid}", type="primary"):
+                        try:
+                            if new_name.strip() != r["name"]:
+                                rename_applied_routine(rid, new_name)
+                            if current_tasks:
+                                originals = {t.id: t for t in current_tasks}
+                                for row in edited_tasks.to_dict("records"):
+                                    t = originals[int(row["task_id"])]
+                                    changes = {}
+                                    new_time = row["Time"].strftime("%H:%M") if _cell(row["Time"]) is not None else t.preferred_time
+                                    if new_time != t.preferred_time:
+                                        changes["preferred_time"] = new_time
+                                    if str(row["Activity"]).strip() != t.title:
+                                        changes["title"] = str(row["Activity"]).strip()
+                                    if _cell(row["Minutes"]) is not None and int(row["Minutes"]) != t.estimated_minutes:
+                                        changes["estimated_minutes"] = int(row["Minutes"])
+                                    if row["Priority"] != t.priority:
+                                        changes["priority"] = row["Priority"]
+                                    if bool(row["Fixed"]) != bool(t.is_fixed):
+                                        changes["is_fixed"] = bool(row["Fixed"])
+                                    if changes:
+                                        update_routine_activity(rid, t.id, changes)
+                            set_save_confirmation("routine_manage", "Routine updated successfully.")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
 
 
 # ===========================================================================

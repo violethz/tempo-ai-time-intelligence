@@ -137,6 +137,17 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 ## Installation & Setup
 
 1. **Clone the repository**:
+### 12. Routine Template Library (Part 10G)
+- **📚 Routine Templates page** (sidebar, after Planning Preferences) with six illustrative built-in routines: CEO Routine, Startup Founder, Job Seeker, Lifelong Learner, Artist & Musician, and Balanced Life. They are starting points, not verified schedules of specific people.
+- **Preview & Customize**: Select or deselect activities, and edit names, start times, durations, categories, priorities, and fixed/flexible flags in an editable table. Apply to *today only*, *every day*, *weekdays*, or *custom days*, with optional start and end dates.
+- **Apply via existing infrastructure**: Activities become ordinary tasks (`insert_task`, existing recurrence rules), so they appear in the Daily Schedule automatically, and flexible ones are optimized by the Smart Planner. Custom days map to `weekdays`/`daily` when possible, otherwise to one `weekly` task per day.
+- **No duplicates, no silent overwrites**: Wake-up, bedtime, lunch, and dinner map onto Planning Preferences instead of becoming tasks. A value that already matches is skipped. A different value changes your preferences only if you approve it (existing values are unchecked by default). Activities that duplicate existing tasks, custom routines, meals, shower, or sleep are skipped.
+- **Pre-apply checks**: Conflicts against existing tasks (next 14 applicable days), routine blocks, waking hours, and other activities in the routine must be acknowledged. Re-applying the same template for an overlapping period requires confirmation.
+- **Atomic apply**: The routine record, its tasks, origin links (`applied_routine_tasks`), and approved preference changes are written in one transaction.
+- **Applied Routine management**: Edit (rename; change activity times, durations, priorities, fixed flags), **Pause** (optionally with an automatic resume date), **Resume**, **Remove**, and **Undo**. Pause and remove delete only future *pending* occurrences, so completed/skipped history, past activities, and unrelated tasks are always preserved. Undo fully reverts an application (including approved preference changes) as long as nothing was completed or skipped yet.
+- **My Templates**: Save any customized routine and reuse it later. Deleting a saved template never affects routines already applied from it.
+- **Schema**: New tables `routine_templates`, `applied_routines`, and `applied_routine_tasks`, created idempotently by `initialize_database()`. Existing tables are unchanged. No LLM or external API is required.
+
    ```bash
    git clone <repo-url>
    cd tempo

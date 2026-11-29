@@ -338,60 +338,66 @@ def get_preferences(db_path=None) -> PlanningPreferences:
         conn.close()
 
 
+def write_preferences(conn, prefs: PlanningPreferences) -> None:
+    """Validate and upsert preferences using an open connection (no commit)."""
+    validate_preferences(prefs)
+    now = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO planning_preferences (
+            id, wake_up_time, bedtime, max_productive_minutes_per_day,
+            preferred_focus_periods, shower_start_time, shower_duration_minutes,
+            lunch_start_time, lunch_duration_minutes,
+            dinner_start_time, dinner_duration_minutes, custom_routines,
+            min_break_duration, preferred_transition_buffer,
+            max_continuous_focus_duration, created_at, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            wake_up_time = excluded.wake_up_time,
+            bedtime = excluded.bedtime,
+            max_productive_minutes_per_day = excluded.max_productive_minutes_per_day,
+            preferred_focus_periods = excluded.preferred_focus_periods,
+            shower_start_time = excluded.shower_start_time,
+            shower_duration_minutes = excluded.shower_duration_minutes,
+            lunch_start_time = excluded.lunch_start_time,
+            lunch_duration_minutes = excluded.lunch_duration_minutes,
+            dinner_start_time = excluded.dinner_start_time,
+            dinner_duration_minutes = excluded.dinner_duration_minutes,
+            custom_routines = excluded.custom_routines,
+            min_break_duration = excluded.min_break_duration,
+            preferred_transition_buffer = excluded.preferred_transition_buffer,
+            max_continuous_focus_duration = excluded.max_continuous_focus_duration,
+            updated_at = excluded.updated_at
+        """,
+        (
+            prefs.wake_up_time,
+            prefs.bedtime,
+            prefs.max_productive_minutes_per_day,
+            json.dumps(prefs.preferred_focus_periods),
+            prefs.shower_start_time,
+            prefs.shower_duration_minutes,
+            prefs.lunch_start_time,
+            prefs.lunch_duration_minutes,
+            prefs.dinner_start_time,
+            prefs.dinner_duration_minutes,
+            json.dumps(prefs.custom_routines or []),
+            prefs.min_break_duration,
+            prefs.preferred_transition_buffer,
+            prefs.max_continuous_focus_duration,
+            now,
+            now,
+        ),
+    )
+
+
 def save_preferences(prefs: PlanningPreferences, db_path=None) -> PlanningPreferences:
     """Validate and persist planning preferences."""
     validate_preferences(prefs)
-    now = datetime.now().isoformat(timespec="seconds")
     conn = get_connection(db_path)
     try:
         with conn:
-            conn.execute(
-                """
-                INSERT INTO planning_preferences (
-                    id, wake_up_time, bedtime, max_productive_minutes_per_day,
-                    preferred_focus_periods, shower_start_time, shower_duration_minutes,
-                    lunch_start_time, lunch_duration_minutes,
-                    dinner_start_time, dinner_duration_minutes, custom_routines,
-                    min_break_duration, preferred_transition_buffer,
-                    max_continuous_focus_duration, created_at, updated_at
-                )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    wake_up_time = excluded.wake_up_time,
-                    bedtime = excluded.bedtime,
-                    max_productive_minutes_per_day = excluded.max_productive_minutes_per_day,
-                    preferred_focus_periods = excluded.preferred_focus_periods,
-                    shower_start_time = excluded.shower_start_time,
-                    shower_duration_minutes = excluded.shower_duration_minutes,
-                    lunch_start_time = excluded.lunch_start_time,
-                    lunch_duration_minutes = excluded.lunch_duration_minutes,
-                    dinner_start_time = excluded.dinner_start_time,
-                    dinner_duration_minutes = excluded.dinner_duration_minutes,
-                    custom_routines = excluded.custom_routines,
-                    min_break_duration = excluded.min_break_duration,
-                    preferred_transition_buffer = excluded.preferred_transition_buffer,
-                    max_continuous_focus_duration = excluded.max_continuous_focus_duration,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    prefs.wake_up_time,
-                    prefs.bedtime,
-                    prefs.max_productive_minutes_per_day,
-                    json.dumps(prefs.preferred_focus_periods),
-                    prefs.shower_start_time,
-                    prefs.shower_duration_minutes,
-                    prefs.lunch_start_time,
-                    prefs.lunch_duration_minutes,
-                    prefs.dinner_start_time,
-                    prefs.dinner_duration_minutes,
-                    json.dumps(prefs.custom_routines or []),
-                    prefs.min_break_duration,
-                    prefs.preferred_transition_buffer,
-                    prefs.max_continuous_focus_duration,
-                    now,
-                    now,
-                ),
-            )
+            write_preferences(conn, prefs)
         return get_preferences(db_path=db_path)
     finally:
         conn.close()

@@ -190,6 +190,97 @@ def get_task(
         conn.close()
 
 
+def insert_task(conn, data: TaskCreate) -> int:
+    """Validate and insert a task using an open connection (no commit).
+
+    Lets callers create several tasks inside one transaction. A one-time task
+    with a start_date also gets its single occurrence. Returns the new task id.
+    """
+
+    validate_task(data)
+
+    cursor = conn.execute(
+        """
+        INSERT INTO tasks (
+            title,
+            description,
+            category,
+            priority,
+            estimated_minutes,
+            task_type,
+            recurrence_rule,
+            recurrence_weekday,
+            preferred_time,
+            deadline,
+            start_date,
+            end_date,
+            is_fixed,
+            earliest_start_time,
+            latest_end_time,
+            goal_id,
+            is_unplanned
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            data.title.strip(),
+            data.description,
+            data.category,
+            data.priority,
+            data.estimated_minutes,
+            data.task_type,
+            data.recurrence_rule,
+            data.recurrence_weekday,
+            data.preferred_time,
+            data.deadline,
+            data.start_date,
+            data.end_date,
+            1 if data.is_fixed else 0,
+            data.earliest_start_time,
+            data.latest_end_time,
+            data.goal_id,
+            1 if getattr(data, "is_unplanned", False) else 0,
+        ),
+    )
+
+    task_id = cursor.lastrowid
+
+    if data.task_type == "one_time" and data.start_date is not None:
+        end_time = calculate_end_time(
+            data.preferred_time,
+            data.estimated_minutes,
+        )
+        conn.execute(
+            """
+            INSERT INTO task_occurrences (
+                task_id,
+                scheduled_date,
+                start_time,
+                end_time,
+                status,
+                original_date,
+                is_fixed,
+                earliest_start_time,
+                latest_end_time
+            )
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            ON CONFLICT(task_id, scheduled_date) DO NOTHING
+            """,
+            (
+                task_id,
+                data.start_date,
+                data.preferred_time,
+                end_time,
+                data.start_date,
+                1 if data.is_fixed else 0,
+                data.earliest_start_time,
+                data.latest_end_time,
+            ),
+        )
+
+    return task_id
+
+
 def create_task(
     data: TaskCreate,
     db_path=None,
@@ -202,84 +293,7 @@ def create_task(
 
     try:
         with conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO tasks (
-                    title,
-                    description,
-                    category,
-                    priority,
-                    estimated_minutes,
-                    task_type,
-                    recurrence_rule,
-                    recurrence_weekday,
-                    preferred_time,
-                    deadline,
-                    start_date,
-                    end_date,
-                    is_fixed,
-                    earliest_start_time,
-                    latest_end_time,
-                    goal_id,
-                    is_unplanned
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    data.title.strip(),
-                    data.description,
-                    data.category,
-                    data.priority,
-                    data.estimated_minutes,
-                    data.task_type,
-                    data.recurrence_rule,
-                    data.recurrence_weekday,
-                    data.preferred_time,
-                    data.deadline,
-                    data.start_date,
-                    data.end_date,
-                    1 if data.is_fixed else 0,
-                    data.earliest_start_time,
-                    data.latest_end_time,
-                    data.goal_id,
-                    1 if getattr(data, "is_unplanned", False) else 0,
-                ),
-            )
-
-            task_id = cursor.lastrowid
-
-            if data.task_type == "one_time" and data.start_date is not None:
-                end_time = calculate_end_time(
-                    data.preferred_time,
-                    data.estimated_minutes,
-                )
-                conn.execute(
-                    """
-                    INSERT INTO task_occurrences (
-                        task_id,
-                        scheduled_date,
-                        start_time,
-                        end_time,
-                        status,
-                        original_date,
-                        is_fixed,
-                        earliest_start_time,
-                        latest_end_time
-                    )
-                    VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
-                    ON CONFLICT(task_id, scheduled_date) DO NOTHING
-                    """,
-                    (
-                        task_id,
-                        data.start_date,
-                        data.preferred_time,
-                        end_time,
-                        data.start_date,
-                        1 if data.is_fixed else 0,
-                        data.earliest_start_time,
-                        data.latest_end_time,
-                    ),
-                )
+            task_id = insert_task(conn, data)
 
         return get_task(task_id, db_path)
 
