@@ -14,7 +14,7 @@ import streamlit as st
 from app.goals import list_goals
 from app.models import TaskCreate
 from app.recurrence import generate_occurrences
-from app.tasks import create_task
+from app.tasks import create_task, sync_duration, sync_end_time
 from app.timeline import find_slot_conflicts
 
 WEEKDAY_NAMES = [
@@ -99,6 +99,30 @@ def render_add_task_form(target_date: date, start_time: str | None = None, durat
 
     has_preferred_time = st.checkbox("Set a preferred time", value=start_time is not None, key="atd_has_time")
 
+    initial_dur = min(1440, max(1, int(duration))) if duration else 30
+    if "atd_duration" not in st.session_state:
+        st.session_state["atd_duration"] = initial_dur
+
+    default_start_t = datetime.strptime(start_time, "%H:%M").time() if start_time else time(9, 0)
+    if "atd_time" not in st.session_state:
+        st.session_state["atd_time"] = default_start_t
+
+    if "atd_end_time" not in st.session_state:
+        st.session_state["atd_end_time"] = sync_end_time(
+            st.session_state["atd_time"],
+            st.session_state["atd_duration"],
+        )
+
+    def _on_atd_start_or_dur_change():
+        s = st.session_state.get("atd_time", time(9, 0))
+        d = st.session_state.get("atd_duration", 30)
+        st.session_state["atd_end_time"] = sync_end_time(s, d)
+
+    def _on_atd_end_change():
+        s = st.session_state.get("atd_time", time(9, 0))
+        e = st.session_state.get("atd_end_time", time(9, 30))
+        st.session_state["atd_duration"] = sync_duration(s, e)
+
     add_earliest = None
     add_latest = None
     if not add_is_fixed:
@@ -116,13 +140,21 @@ def render_add_task_form(target_date: date, start_time: str | None = None, durat
     priority = priority_col.selectbox("Priority", ["low", "medium", "high"], index=1, format_func=str.capitalize, key="atd_priority")
     duration_minutes = duration_col.number_input(
         "Duration (minutes)", min_value=1, max_value=1440,
-        value=min(1440, max(1, int(duration))) if duration else 30, step=5, key="atd_duration",
+        step=5, key="atd_duration",
+        on_change=_on_atd_start_or_dur_change,
     )
 
     preferred_time = None
     if has_preferred_time:
-        default_t = datetime.strptime(start_time, "%H:%M").time() if start_time else time(9, 0)
-        preferred_time = st.time_input("Preferred time", value=default_t, key="atd_time")
+        if "atd_end_time" not in st.session_state:
+            st.session_state["atd_end_time"] = sync_end_time(
+                st.session_state["atd_time"],
+                st.session_state["atd_duration"],
+            )
+        c_st, c_et = st.columns(2)
+        st_val = c_st.time_input("Start time", key="atd_time", on_change=_on_atd_start_or_dur_change)
+        et_val = c_et.time_input("End time", key="atd_end_time", on_change=_on_atd_end_change)
+        preferred_time = st_val
 
     # Warn (without blocking) when the slot collides with something.
     if preferred_time is not None:

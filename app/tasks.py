@@ -1,7 +1,7 @@
 """Task management operations for Tempo."""
 
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 from app.database import get_connection
 from app.models import Task, TaskCreate, task_from_row
@@ -35,6 +35,22 @@ EDITABLE_FIELDS = {
     "latest_end_time",
     "goal_id",
 }
+
+
+def sync_end_time(start_t: time, duration_minutes: int) -> time:
+    """Calculate end time from start time and duration in minutes, handling midnight crossing."""
+    sm = start_t.hour * 60 + start_t.minute
+    dur = max(1, min(1440, int(duration_minutes)))
+    em = (sm + dur) % 1440
+    return time(em // 60, em % 60)
+
+
+def sync_duration(start_t: time, end_t: time) -> int:
+    """Calculate duration in minutes from start time and end time, handling midnight crossing."""
+    sm = start_t.hour * 60 + start_t.minute
+    em = end_t.hour * 60 + end_t.minute
+    diff = (em - sm) % 1440
+    return 1440 if diff == 0 else diff
 
 
 def _validate_iso_date(value: str, field_name: str) -> date:

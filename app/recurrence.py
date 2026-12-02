@@ -56,7 +56,7 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
         with conn:
             rows = conn.execute(
                 """
-                SELECT id, scheduled_date, status, original_date
+                SELECT id, scheduled_date, status, original_date, start_time, end_time, is_fixed
                 FROM task_occurrences
                 WHERE task_id = ?
                 ORDER BY scheduled_date
@@ -138,6 +138,30 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                                     row["id"],
                                 ),
                             )
+                    else:
+                        # Completed or skipped occurrence:
+                        # Update planned duration / end_time and is_fixed while preserving
+                        # completion status, completed_at, and historical records.
+                        occ_start = row["start_time"] or task.preferred_time
+                        new_occ_end = calculate_end_time(
+                            occ_start,
+                            task.estimated_minutes,
+                        )
+                        conn.execute(
+                            """
+                            UPDATE task_occurrences
+                            SET start_time = COALESCE(?, start_time),
+                                end_time = ?,
+                                is_fixed = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                occ_start,
+                                new_occ_end,
+                                1 if task.is_fixed else 0,
+                                row["id"],
+                            ),
+                        )
                 return deleted_count
 
             # --- Recurring task reconciliation ---
@@ -170,11 +194,42 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                         conn.execute(
                             """
                             UPDATE task_occurrences
-                            SET start_time = ?, end_time = ?
+                            SET start_time = ?,
+                                end_time = ?,
+                                is_fixed = ?,
+                                earliest_start_time = ?,
+                                latest_end_time = ?
                             WHERE id = ?
                             """,
-                            (task.preferred_time, end_time, row["id"]),
+                            (
+                                task.preferred_time,
+                                end_time,
+                                1 if task.is_fixed else 0,
+                                task.earliest_start_time,
+                                task.latest_end_time,
+                                row["id"],
+                            ),
                         )
+                else:
+                    # Completed or skipped occurrence of recurring task:
+                    occ_start = row["start_time"] or task.preferred_time
+                    new_occ_end = calculate_end_time(
+                        occ_start,
+                        task.estimated_minutes,
+                    )
+                    conn.execute(
+                        """
+                        UPDATE task_occurrences
+                        SET end_time = ?,
+                            is_fixed = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_occ_end,
+                            1 if task.is_fixed else 0,
+                            row["id"],
+                        ),
+                    )
 
             if task.is_active and task.task_type == "recurring" and pending_dates and max_date:
                 min_pending_date = min(pending_dates)

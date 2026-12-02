@@ -3,6 +3,11 @@
 Tempo is a personal time management application built with SQLite and Streamlit.
 It is designed to grow into an intelligent, AI-powered personal planner for professionals, students, freelancers, entrepreneurs or any other individuals.
 
+* Daily Schedule
+* Preferences
+* Smart Planner
+* AI Planner
+
 ---
 
 ## Features
@@ -132,11 +137,6 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 - **Separate & Local**: Stored in dedicated SQLite tables (`daily_reflections`, `wellbeing_items`, `daily_wellbeing_checks`), kept apart from task and productivity metrics, and never included in the AI planning context.
 - **Analytics-Ready Retrieval** (`app/wellbeing.py`): `get_wellbeing_daily_series()`, `summarize_wellbeing()`, and `get_weekly_wellbeing_summary()` for the weekly/monthly Personal Analytics planned in Part 12.
 
----
-
-## Installation & Setup
-
-1. **Clone the repository**:
 ### 12. Routine Template Library (Part 10G)
 - **📚 Routine Templates page** (sidebar, after Planning Preferences) with six illustrative built-in routines: CEO Routine, Startup Founder, Job Seeker, Lifelong Learner, Artist & Musician, and Balanced Life. They are starting points, not verified schedules of specific people.
 - **Preview & Customize**: Select or deselect activities, and edit names, start times, durations, categories, priorities, and fixed/flexible flags in an editable table. Apply to *today only*, *every day*, *weekdays*, or *custom days*, with optional start and end dates.
@@ -148,6 +148,11 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
 - **My Templates**: Save any customized routine and reuse it later. Deleting a saved template never affects routines already applied from it.
 - **Schema**: New tables `routine_templates`, `applied_routines`, and `applied_routine_tasks`, created idempotently by `initialize_database()`. Existing tables are unchanged. No LLM or external API is required.
 
+---
+
+## Installation & Setup
+
+1. **Clone the repository**:
    ```bash
    git clone <repo-url>
    cd tempo

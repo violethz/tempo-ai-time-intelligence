@@ -111,6 +111,8 @@ from app.tasks import (
     delete_occurrence,
     delete_task,
     get_task,
+    sync_duration,
+    sync_end_time,
     update_task,
 )
 from app.timeline import (
@@ -584,12 +586,45 @@ if nav_selection == "📅 Daily Schedule":
             format_func=str.capitalize,
         )
 
+        k_dur = f"edit_dur_{task_id}"
+        k_start = f"edit_pref_time_{task_id}"
+        k_end = f"edit_end_time_{task_id}"
+        k_has_pref = f"edit_has_pref_{task_id}"
+
+        cur_dur = int(task.estimated_minutes or 30)
+        if k_dur not in st.session_state:
+            st.session_state[k_dur] = cur_dur
+
+        cur_start = time(9, 0)
+        if task.preferred_time:
+            parts = task.preferred_time.split(":")
+            cur_start = time(int(parts[0]), int(parts[1]))
+        if k_start not in st.session_state:
+            st.session_state[k_start] = cur_start
+
+        if k_end not in st.session_state:
+            st.session_state[k_end] = sync_end_time(
+                st.session_state[k_start],
+                st.session_state[k_dur],
+            )
+
+        def _on_edit_start_or_dur_change():
+            s = st.session_state.get(k_start, time(9, 0))
+            d = st.session_state.get(k_dur, 30)
+            st.session_state[k_end] = sync_end_time(s, d)
+
+        def _on_edit_end_change():
+            s = st.session_state.get(k_start, time(9, 0))
+            e = st.session_state.get(k_end, time(9, 30))
+            st.session_state[k_dur] = sync_duration(s, e)
+
         new_estimated_minutes = st.number_input(
             "Duration (minutes)",
             min_value=1,
             max_value=1440,
-            value=task.estimated_minutes or 30,
             step=5,
+            key=k_dur,
+            on_change=_on_edit_start_or_dur_change,
         )
 
         # Fixed vs Flexible scheduling (Ex04)
@@ -617,19 +652,27 @@ if nav_selection == "📅 Daily Schedule":
         has_preferred_time = st.checkbox(
             "Set a preferred time",
             value=task.preferred_time is not None,
-            key=f"edit_has_pref_{task_id}",
+            key=k_has_pref,
         )
         new_preferred_time = None
         if has_preferred_time:
-            default_time = time(9, 0)
-            if task.preferred_time:
-                parts = task.preferred_time.split(":")
-                default_time = time(int(parts[0]), int(parts[1]))
-            new_preferred_time = st.time_input(
-                "Preferred time",
-                value=default_time,
-                key=f"edit_pref_time_{task_id}",
+            if k_end not in st.session_state:
+                st.session_state[k_end] = sync_end_time(
+                    st.session_state[k_start],
+                    st.session_state[k_dur],
+                )
+            c_st, c_et = st.columns(2)
+            st_val = c_st.time_input(
+                "Start time",
+                key=k_start,
+                on_change=_on_edit_start_or_dur_change,
             )
+            et_val = c_et.time_input(
+                "End time",
+                key=k_end,
+                on_change=_on_edit_end_change,
+            )
+            new_preferred_time = st_val
 
         # Earliest start & latest end for flexible tasks
         new_earliest = None
@@ -743,12 +786,13 @@ if nav_selection == "📅 Daily Schedule":
             if new_priority != task.priority:
                 changes["priority"] = new_priority
 
-            if new_estimated_minutes != task.estimated_minutes:
-                changes["estimated_minutes"] = int(new_estimated_minutes)
+            final_duration = int(st.session_state.get(k_dur, new_estimated_minutes))
+            if final_duration != task.estimated_minutes:
+                changes["estimated_minutes"] = final_duration
 
             pref_time_str = (
                 new_preferred_time.strftime("%H:%M")
-                if new_preferred_time is not None
+                if has_preferred_time and new_preferred_time is not None
                 else None
             )
             if pref_time_str != task.preferred_time:
@@ -789,10 +833,14 @@ if nav_selection == "📅 Daily Schedule":
             except ValueError as exc:
                 st.error(str(exc))
             else:
+                for k in (k_dur, k_start, k_end, k_has_pref):
+                    st.session_state.pop(k, None)
                 st.session_state["task_updated"] = True
                 st.rerun()
 
         if cancel_col.button("Cancel", use_container_width=True):
+            for k in (k_dur, k_start, k_end, k_has_pref):
+                st.session_state.pop(k, None)
             st.rerun()
 
 
@@ -1795,6 +1843,77 @@ elif nav_selection == "⚙️ Planning Preferences":
         st.subheader("🎯 Personal Goals")
         st.caption("Manage target time allocations for high-level personal and professional goals.")
 
+        @st.dialog("Edit Goal")
+        def edit_goal_dialog(goal):
+            st.caption(f"Editing: **{goal.title}**")
+
+            new_title = st.text_input("Goal Title", value=goal.title, key=f"eg_title_{goal.id}")
+            new_desc = st.text_area("Description", value=goal.description or "", key=f"eg_desc_{goal.id}")
+            new_cat = st.text_input("Category", value=goal.category or "", key=f"eg_cat_{goal.id}")
+
+            gc1, gc2 = st.columns(2)
+            prio_opts = ["low", "medium", "high"]
+            prio_idx = prio_opts.index(goal.priority) if goal.priority in prio_opts else 1
+            new_prio = gc1.selectbox("Priority", prio_opts, index=prio_idx, format_func=str.capitalize, key=f"eg_prio_{goal.id}")
+            new_tmin = gc2.number_input(
+                "Target minutes per week",
+                min_value=0,
+                max_value=10080,
+                value=goal.target_minutes_per_week,
+                step=30,
+                key=f"eg_tmin_{goal.id}",
+            )
+
+            cur_dl = date.fromisoformat(goal.deadline) if goal.deadline else None
+            new_deadline = st.date_input("Target Deadline (optional)", value=cur_dl, key=f"eg_deadline_{goal.id}")
+            new_days = st.multiselect(
+                "Preferred Days",
+                list(range(7)),
+                default=goal.preferred_days if goal.preferred_days else [],
+                format_func=lambda i: WEEKDAY_NAMES[i],
+                key=f"eg_days_{goal.id}",
+            )
+
+            save_col, cancel_col = st.columns(2)
+            if save_col.button("Save", type="primary", use_container_width=True, key=f"eg_save_{goal.id}"):
+                if not new_title.strip():
+                    st.error("Goal title cannot be empty.")
+                    return
+
+                changes = {}
+                if new_title.strip() != goal.title:
+                    changes["title"] = new_title.strip()
+                desc_val = new_desc.strip() or None
+                if desc_val != goal.description:
+                    changes["description"] = desc_val
+                cat_val = new_cat.strip() or None
+                if cat_val != goal.category:
+                    changes["category"] = cat_val
+                if new_prio != goal.priority:
+                    changes["priority"] = new_prio
+                if int(new_tmin) != goal.target_minutes_per_week:
+                    changes["target_minutes_per_week"] = int(new_tmin)
+                dl_val = new_deadline.isoformat() if new_deadline else None
+                if dl_val != goal.deadline:
+                    changes["deadline"] = dl_val
+                if sorted(new_days) != sorted(goal.preferred_days or []):
+                    changes["preferred_days"] = sorted(new_days)
+
+                if not changes:
+                    st.info("No changes detected.")
+                    return
+
+                try:
+                    update_goal(goal.id, changes)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    set_save_confirmation("goals", f"Goal '{new_title.strip()}' updated successfully.")
+                    st.rerun()
+
+            if cancel_col.button("Cancel", use_container_width=True, key=f"eg_cancel_{goal.id}"):
+                st.rerun()
+
         all_goals = list_goals(active_only=False)
 
         if all_goals:
@@ -1803,7 +1922,7 @@ elif nav_selection == "⚙️ Planning Preferences":
                     st.write(g.description or "No description.")
                     st.write(f"Category: **{g.category or 'General'}**  ·  Deadline: **{g.deadline or 'None'}**")
 
-                    g_col1, g_col2 = st.columns(2)
+                    g_col1, g_col_edit, g_col2 = st.columns(3)
                     if g.is_active:
                         if g_col1.button("Archive Goal", key=f"arch_goal_{g.id}"):
                             archive_goal(g.id)
@@ -1814,6 +1933,9 @@ elif nav_selection == "⚙️ Planning Preferences":
                             update_goal(g.id, {"is_active": True})
                             set_save_confirmation("goals", "Goal reactivated successfully.")
                             st.rerun()
+
+                    if g_col_edit.button("Edit Goal", key=f"edit_goal_{g.id}"):
+                        edit_goal_dialog(g)
 
                     if g_col2.button("Delete Goal", key=f"del_goal_{g.id}", type="primary"):
                         delete_goal(g.id)
