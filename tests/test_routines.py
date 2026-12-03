@@ -676,6 +676,7 @@ class TestRoutineTemplatesUI:
         assert not app.exception
         assert get_applied_routine(rid, db_path=db)["status"] == "paused"
 
+        app.session_state[f"rt_auto_{rid}"] = False
         app.button(key=f"rt_resume_{rid}").click().run()
         assert get_applied_routine(rid, db_path=db)["status"] == "active"
 

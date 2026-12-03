@@ -35,6 +35,7 @@ except ImportError:
     pass
 
 from app.add_task_form import render_add_task_form
+from app.analytics_ui import render_personal_analytics_page
 from app.database import initialize_database
 from app.goals import (
     archive_goal,
@@ -158,7 +159,14 @@ WEEKDAY_NAMES = [
 # ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
-nav_options = ["📅 Daily Schedule", "⚙️ Planning Preferences", "📚 Routine Templates", "🧠 Smart Planner", "✨ AI Planner"]
+nav_options = [
+    "📅 Daily Schedule",
+    "📊 Personal Analytics",
+    "⚙️ Planning Preferences",
+    "📚 Routine Templates",
+    "🧠 Smart Planner",
+    "✨ AI Planner",
+]
 default_nav_idx = 0
 if "nav_selection_override" in st.session_state:
     override_val = st.session_state.pop("nav_selection_override")
@@ -922,6 +930,7 @@ if nav_selection == "📅 Daily Schedule":
         c_ts, c_te = st.columns(2)
         act_s = c_ts.text_input("Actual start time (HH:MM, optional)", key=f"act_s_{occurrence_id}")
         act_e = c_te.text_input("Actual end time (HH:MM, optional)", key=f"act_e_{occurrence_id}")
+        use_estimated = st.checkbox("Accept planned duration as estimated actual time", value=False, key=f"act_est_{occurrence_id}")
         notes = st.text_area("Notes (optional)", key=f"act_notes_{occurrence_id}")
 
         b_save, b_cancel = st.columns(2)
@@ -929,10 +938,12 @@ if nav_selection == "📅 Daily Schedule":
             try:
                 complete_occurrence(
                     occurrence_id,
-                    actual_minutes=int(act_mins),
+                    actual_minutes=int(act_mins) if not use_estimated else None,
                     notes=notes.strip() if notes else None,
                     actual_start=act_s.strip() if act_s else None,
                     actual_end=act_e.strip() if act_e else None,
+                    duration_source="estimated" if use_estimated else "recorded",
+                    accept_planned_as_estimated=use_estimated,
                 )
             except ValueError as exc:
                 st.error(str(exc))
@@ -940,6 +951,33 @@ if nav_selection == "📅 Daily Schedule":
                 st.session_state["task_completed_msg"] = f"Activity '{task_title}' marked complete ({act_mins} min recorded)."
                 st.rerun()
 
+        if b_cancel.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
+    @st.dialog("Skip activity")
+    def skip_occurrence_dialog(occurrence_id, task_title):
+        st.caption(f"Activity: **{task_title}**")
+        st.info("Skipping preserves your scheduled plan without consuming time.")
+        reason_choice = st.selectbox(
+            "Skip reason (optional)",
+            ["(None)", "Changed priorities", "Low energy", "Unexpected commitments", "Rescheduled", "Other"],
+            key=f"skip_reason_sel_{occurrence_id}",
+        )
+        custom_reason = ""
+        if reason_choice == "Other":
+            custom_reason = st.text_input("Specify reason", key=f"skip_reason_custom_{occurrence_id}")
+
+        final_reason = custom_reason.strip() if reason_choice == "Other" else (None if reason_choice == "(None)" else reason_choice)
+        b_skip, b_cancel = st.columns(2)
+        if b_skip.button("Confirm skip", type="primary", use_container_width=True):
+            try:
+                skip_occurrence(occurrence_id, reason=final_reason)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["task_completed_msg"] = f"Activity '{task_title}' skipped."
+                st.rerun()
         if b_cancel.button("Cancel", use_container_width=True):
             st.rerun()
 
@@ -1118,6 +1156,7 @@ if nav_selection == "📅 Daily Schedule":
         "edit_task": edit_task_dialog,
         "reschedule": reschedule_occurrence_dialog,
         "complete": complete_occurrence_dialog,
+        "skip": skip_occurrence_dialog,
         "edit_history": edit_history_dialog,
         "delete": confirm_delete_occurrence_or_task,
         "archive": confirm_archive_task,
@@ -1333,12 +1372,12 @@ if nav_selection == "📅 Daily Schedule":
                                             request_dialog("complete", occurrence_id=occ_id, task_title=occ.get("title", title), planned_minutes=dur)
                                         if st.button("Quick complete", key=f"pop_comp_{occ_id}",
                                                      icon=":material/check:",
-                                                     help="Complete with planned duration"):
-                                            run_status_action(complete_occurrence, occ_id)
+                                                     help="Complete with planned duration accepted as estimated"):
+                                            run_status_action(complete_occurrence, occ_id, accept_planned_as_estimated=True)
                                         if st.button("Skip activity", key=f"pop_skip_{occ_id}",
                                                      icon=":material/skip_next:",
                                                      help="Mark activity as skipped"):
-                                            run_status_action(skip_occurrence, occ_id)
+                                            request_dialog("skip", occurrence_id=occ_id, task_title=occ.get("title", title))
                                     elif status == "completed":
                                         if st.button("Edit completion history", key=f"pop_edithist_{occ_id}",
                                                      icon=":material/history_edu:",
@@ -2064,6 +2103,13 @@ elif nav_selection == "⚙️ Planning Preferences":
                     st.error(str(exc))
 
         render_save_confirmation("wellbeing_add")
+
+
+# ===========================================================================
+# PAGE: PERSONAL ANALYTICS (Part 11)
+# ===========================================================================
+elif nav_selection == "📊 Personal Analytics":
+    render_personal_analytics_page()
 
 
 # ===========================================================================

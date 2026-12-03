@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS task_occurrences (
                                 CHECK (status IN ('pending', 'completed', 'skipped')),
     completed_at        TEXT,               -- ISO 8601 local timestamp
     original_date       TEXT,               -- original date before manual rescheduling
+    original_start_time TEXT,               -- original start time before rescheduling
+    original_end_time   TEXT,               -- original end time before rescheduling
+    skip_reason         TEXT,               -- optional reason if skipped
     is_fixed            INTEGER CHECK (is_fixed IS NULL OR is_fixed IN (0, 1)),
     earliest_start_time TEXT,               -- optional occurrence-level override
     latest_end_time     TEXT,               -- optional occurrence-level override
@@ -61,12 +64,14 @@ CREATE TABLE IF NOT EXISTS task_occurrences (
 );
 
 CREATE TABLE IF NOT EXISTS task_history (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    occurrence_id  INTEGER NOT NULL UNIQUE,   -- one occurrence -> one record
-    actual_start   TEXT,
-    actual_end     TEXT,
-    actual_minutes INTEGER CHECK (actual_minutes IS NULL OR actual_minutes >= 0),
-    notes          TEXT,
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurrence_id   INTEGER NOT NULL UNIQUE,   -- one occurrence -> one record
+    actual_start    TEXT,
+    actual_end      TEXT,
+    actual_minutes  INTEGER CHECK (actual_minutes IS NULL OR actual_minutes >= 0),
+    duration_source TEXT    NOT NULL DEFAULT 'unknown'
+                            CHECK (duration_source IN ('recorded', 'estimated', 'unknown')),
+    notes           TEXT,
     FOREIGN KEY (occurrence_id) REFERENCES task_occurrences (id) ON DELETE CASCADE
 );
 
@@ -126,6 +131,8 @@ CREATE TABLE IF NOT EXISTS goals (
 
 CREATE INDEX IF NOT EXISTS idx_occurrences_date
     ON task_occurrences (scheduled_date);
+CREATE INDEX IF NOT EXISTS idx_occurrences_date_status
+    ON task_occurrences (scheduled_date, status);
 CREATE INDEX IF NOT EXISTS idx_occurrences_task
     ON task_occurrences (task_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_active
@@ -297,6 +304,21 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE task_occurrences ADD COLUMN earliest_start_time TEXT")
     if "latest_end_time" not in occ_columns:
         conn.execute("ALTER TABLE task_occurrences ADD COLUMN latest_end_time TEXT")
+
+    if "original_start_time" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN original_start_time TEXT")
+    if "original_end_time" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN original_end_time TEXT")
+    if "skip_reason" not in occ_columns:
+        conn.execute("ALTER TABLE task_occurrences ADD COLUMN skip_reason TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_occurrences_date_status ON task_occurrences (scheduled_date, status)")
+
+    # Task history migrations
+    cursor_hist = conn.execute("PRAGMA table_info(task_history)")
+    hist_columns = {row["name"] for row in cursor_hist.fetchall()}
+    if "duration_source" not in hist_columns:
+        conn.execute("ALTER TABLE task_history ADD COLUMN duration_source TEXT NOT NULL DEFAULT 'unknown' CHECK (duration_source IN ('recorded', 'estimated', 'unknown'))")
+        conn.execute("UPDATE task_history SET duration_source = 'recorded' WHERE actual_minutes IS NOT NULL")
 
     # Planning preferences migrations
     cursor_pref = conn.execute("PRAGMA table_info(planning_preferences)")

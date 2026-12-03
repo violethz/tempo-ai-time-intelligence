@@ -28,11 +28,14 @@ def complete_occurrence(
     notes: str | None = None,
     actual_start: str | None = None,
     actual_end: str | None = None,
+    duration_source: str | None = None,
+    accept_planned_as_estimated: bool = False,
     db_path=None,
 ) -> None:
     """Mark an occurrence as completed and record its history.
     
-    Accepts optional actual_minutes, notes, actual_start (HH:MM), and actual_end (HH:MM).
+    Accepts optional actual_minutes, notes, actual_start (HH:MM), actual_end (HH:MM),
+    duration_source ('recorded' | 'estimated' | 'unknown'), and accept_planned_as_estimated flag.
     """
 
     if actual_start is not None:
@@ -57,9 +60,10 @@ def complete_occurrence(
         with conn:
             occurrence = conn.execute(
                 """
-                SELECT id, status
-                FROM task_occurrences
-                WHERE id = ?
+                SELECT o.id, o.status, o.start_time, o.end_time, t.estimated_minutes
+                FROM task_occurrences o
+                JOIN tasks t ON o.task_id = t.id
+                WHERE o.id = ?
                 """,
                 (occurrence_id,),
             ).fetchone()
@@ -73,6 +77,22 @@ def complete_occurrence(
                 raise ValueError(
                     "Only pending occurrences can be completed."
                 )
+
+            # Support accepting planned duration as estimated actual duration
+            if accept_planned_as_estimated and actual_minutes is None:
+                if occurrence["start_time"] and occurrence["end_time"]:
+                    sm = int(occurrence["start_time"][:2]) * 60 + int(occurrence["start_time"][3:5])
+                    em = int(occurrence["end_time"][:2]) * 60 + int(occurrence["end_time"][3:5])
+                    actual_minutes = (em - sm) if em >= sm else (1440 - sm + em)
+                elif occurrence["estimated_minutes"]:
+                    actual_minutes = occurrence["estimated_minutes"]
+                else:
+                    actual_minutes = 30
+                if duration_source is None:
+                    duration_source = "estimated"
+
+            if duration_source is None:
+                duration_source = "recorded" if actual_minutes is not None else "unknown"
 
             completed_at = datetime.now().isoformat(
                 timespec="seconds"
@@ -95,11 +115,12 @@ def complete_occurrence(
                     actual_start,
                     actual_end,
                     actual_minutes,
+                    duration_source,
                     notes
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (occurrence_id, actual_start, actual_end, actual_minutes, notes),
+                (occurrence_id, actual_start, actual_end, actual_minutes, duration_source, notes),
             )
 
     finally:
@@ -112,6 +133,7 @@ def update_occurrence_history(
     notes: str | None = None,
     actual_start: str | None = None,
     actual_end: str | None = None,
+    duration_source: str | None = None,
     db_path=None,
 ) -> None:
     """Update or insert actual completion history for an occurrence."""
@@ -129,6 +151,9 @@ def update_occurrence_history(
         if type(actual_minutes) is not int or actual_minutes < 0:
             raise ValueError("Actual minutes must be a non-negative integer.")
 
+    if duration_source is None:
+        duration_source = "recorded" if actual_minutes is not None else "unknown"
+
     conn = get_connection(db_path)
     try:
         with conn:
@@ -142,15 +167,16 @@ def update_occurrence_history(
             conn.execute(
                 """
                 INSERT INTO task_history (
-                    occurrence_id, actual_start, actual_end, actual_minutes, notes
-                ) VALUES (?, ?, ?, ?, ?)
+                    occurrence_id, actual_start, actual_end, actual_minutes, duration_source, notes
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(occurrence_id) DO UPDATE SET
                     actual_start = excluded.actual_start,
                     actual_end = excluded.actual_end,
                     actual_minutes = excluded.actual_minutes,
+                    duration_source = excluded.duration_source,
                     notes = excluded.notes
                 """,
-                (occurrence_id, actual_start, actual_end, actual_minutes, notes),
+                (occurrence_id, actual_start, actual_end, actual_minutes, duration_source, notes),
             )
     finally:
         conn.close()
@@ -237,8 +263,8 @@ def record_unplanned_activity(
             conn.execute(
                 """
                 INSERT INTO task_history (
-                    occurrence_id, actual_start, actual_end, actual_minutes, notes
-                ) VALUES (?, ?, ?, ?, ?)
+                    occurrence_id, actual_start, actual_end, actual_minutes, duration_source, notes
+                ) VALUES (?, ?, ?, ?, 'recorded', ?)
                 """,
                 (occ_id, start_time, end_time, duration_minutes, notes),
             )
@@ -250,9 +276,10 @@ def record_unplanned_activity(
 
 def skip_occurrence(
     occurrence_id: int,
+    reason: str | None = None,
     db_path=None,
 ) -> None:
-    """Mark a pending occurrence as skipped."""
+    """Mark a pending occurrence as skipped with an optional reason."""
 
     conn = get_connection(db_path)
 
@@ -280,10 +307,11 @@ def skip_occurrence(
             conn.execute(
                 """
                 UPDATE task_occurrences
-                SET status = 'skipped'
+                SET status = 'skipped',
+                    skip_reason = ?
                 WHERE id = ?
                 """,
-                (occurrence_id,),
+                (reason, occurrence_id),
             )
 
     finally:
@@ -311,6 +339,7 @@ def get_task_history(
                 h.actual_start,
                 h.actual_end,
                 h.actual_minutes,
+                h.duration_source,
                 h.notes
             FROM task_history AS h
             JOIN task_occurrences AS o
@@ -358,5 +387,82 @@ def reopen_occurrence(occurrence_id: int, db_path=None) -> None:
                 (occurrence_id,),
             )
 
+    finally:
+        conn.close()
+
+
+def detect_overlapping_activities(
+    target_date: str,
+    db_path=None,
+) -> list[dict]:
+    """Identify overlapping activity intervals on a given date.
+    
+    Checks both explicitly recorded actual time (actual_start to actual_end)
+    and scheduled time for activities on target_date. Returns list of overlap details.
+    """
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                o.id AS occurrence_id,
+                t.title,
+                t.category,
+                o.status,
+                o.start_time,
+                o.end_time,
+                h.actual_start,
+                h.actual_end,
+                h.actual_minutes,
+                h.duration_source
+            FROM task_occurrences o
+            JOIN tasks t ON o.task_id = t.id
+            LEFT JOIN task_history h ON o.id = h.occurrence_id
+            WHERE o.scheduled_date = ?
+            ORDER BY COALESCE(h.actual_start, o.start_time), o.id
+            """,
+            (target_date,),
+        ).fetchall()
+
+        intervals = []
+        for r in rows:
+            # Use actual time interval if recorded, else scheduled interval if present
+            s = r["actual_start"] or r["start_time"]
+            e = r["actual_end"] or r["end_time"]
+            if s and e:
+                sm = int(s[:2]) * 60 + int(s[3:5])
+                em = int(e[:2]) * 60 + int(e[3:5])
+                if em < sm:
+                    em += 1440  # cross-midnight
+                intervals.append({
+                    "occurrence_id": r["occurrence_id"],
+                    "title": r["title"],
+                    "category": r["category"],
+                    "start": s,
+                    "end": e,
+                    "start_min": sm,
+                    "end_min": em,
+                    "is_actual": bool(r["actual_start"] and r["actual_end"]),
+                })
+
+        overlaps = []
+        for i in range(len(intervals)):
+            for j in range(i + 1, len(intervals)):
+                a, b = intervals[i], intervals[j]
+                # Check for overlap: max(start) < min(end)
+                overlap_start = max(a["start_min"], b["start_min"])
+                overlap_end = min(a["end_min"], b["end_min"])
+                if overlap_start < overlap_end:
+                    overlaps.append({
+                        "activity_a": a["title"],
+                        "occurrence_a_id": a["occurrence_id"],
+                        "activity_b": b["title"],
+                        "occurrence_b_id": b["occurrence_id"],
+                        "overlap_minutes": overlap_end - overlap_start,
+                        "overlap_start_min": overlap_start,
+                        "overlap_end_min": overlap_end,
+                    })
+
+        return overlaps
     finally:
         conn.close()

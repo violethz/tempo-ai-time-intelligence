@@ -351,7 +351,9 @@ def reschedule_occurrence(
         row = conn.execute(
             """
             SELECT o.id, o.task_id, o.scheduled_date, o.start_time,
-                   o.end_time, o.status, o.original_date, t.task_type, t.estimated_minutes
+                   o.end_time, o.status, o.original_date,
+                   o.original_start_time, o.original_end_time,
+                   t.task_type, t.estimated_minutes
             FROM task_occurrences o
             JOIN tasks t ON o.task_id = t.id
             WHERE o.id = ?
@@ -411,10 +413,13 @@ def reschedule_occurrence(
             end_dt = start_dt + timedelta(minutes=duration)
             end_time = end_dt.strftime("%H:%M")
 
-        # Keep original_date anchor if it exists, otherwise anchor to current scheduled_date
+        # Keep original anchors if they exist, otherwise anchor to current planned values
+        row_keys = row.keys() if hasattr(row, "keys") else ()
         original_date = row["original_date"] or row["scheduled_date"]
+        orig_s = row["original_start_time"] if "original_start_time" in row_keys and row["original_start_time"] else row["start_time"]
+        orig_e = row["original_end_time"] if "original_end_time" in row_keys and row["original_end_time"] else row["end_time"]
 
-        target_is_fixed = is_fixed if is_fixed is not None else bool(row["is_fixed"] if "is_fixed" in row.keys() else False)
+        target_is_fixed = is_fixed if is_fixed is not None else bool(row["is_fixed"] if "is_fixed" in row_keys else False)
         if target_is_fixed and start_time is None:
             raise ValueError("Fixed activities require a valid scheduled time.")
 
@@ -430,6 +435,8 @@ def reschedule_occurrence(
                     start_time = ?,
                     end_time = ?,
                     original_date = ?,
+                    original_start_time = COALESCE(original_start_time, ?),
+                    original_end_time = COALESCE(original_end_time, ?),
                     is_fixed = COALESCE(?, is_fixed),
                     earliest_start_time = COALESCE(?, earliest_start_time),
                     latest_end_time = COALESCE(?, latest_end_time)
@@ -440,6 +447,8 @@ def reschedule_occurrence(
                     start_time,
                     end_time,
                     original_date,
+                    orig_s,
+                    orig_e,
                     fixed_val,
                     earliest_start_time,
                     latest_end_time,
