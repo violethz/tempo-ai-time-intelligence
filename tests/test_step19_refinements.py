@@ -238,3 +238,45 @@ def test_unplanned_activity_with_category_and_productive_flag(db):
 
     assert row["category"] == "Household Chores"
     assert row["is_productive"] == 0
+
+
+def test_non_productive_tasks_do_not_show_completion_buttons_in_ui(db, monkeypatch):
+    from streamlit.delta_generator_singletons import get_dg_singleton_instance
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(get_dg_singleton_instance().main_dg, "_form_data", None)
+    monkeypatch.setenv("TEMPO_DB_PATH", str(db))
+
+    target = date(2026, 12, 10)
+    # 1. Productive task: Coding
+    t_prod = create_task(TaskCreate(title="Coding", category="Work & Career", estimated_minutes=60, start_date="2026-12-10", preferred_time="09:00", is_productive=True), db_path=db)
+    # 2. Non-productive task: Subway
+    t_nonprod = create_task(TaskCreate(title="Subway", category="Transportation", estimated_minutes=45, start_date="2026-12-10", preferred_time="10:30", is_productive=False), db_path=db)
+
+    generate_occurrences(target, target, db_path=db)
+    occs = get_occurrences(target, db_path=db)
+    occ_prod = next(o for o in occs if o["task_id"] == t_prod.id)
+    occ_nonprod = next(o for o in occs if o["task_id"] == t_nonprod.id)
+
+    at = AppTest.from_file("../app/main.py", default_timeout=60)
+    at.session_state["selected_date"] = target
+    at.run()
+
+    # Productive task has "Mark as complete" button: ds_pending_{occ_id} and quick complete / skip
+    assert at.button(key=f"ds_pending_{occ_prod['id']}") is not None
+    assert at.button(key=f"pop_comp_det_{occ_prod['id']}") is not None
+    assert at.button(key=f"pop_comp_{occ_prod['id']}") is not None
+    assert at.button(key=f"pop_skip_{occ_prod['id']}") is not None
+
+    # Non-productive task does NOT have completion or skip buttons
+    all_btn_keys = {b.key for b in at.button if b.key}
+    assert f"ds_pending_{occ_nonprod['id']}" not in all_btn_keys
+    assert f"pop_comp_det_{occ_nonprod['id']}" not in all_btn_keys
+    assert f"pop_comp_{occ_nonprod['id']}" not in all_btn_keys
+    assert f"pop_skip_{occ_nonprod['id']}" not in all_btn_keys
+
+    # But non-productive task DOES have Edit, Reschedule, Delete
+    assert f"pop_edit_{occ_nonprod['id']}" in all_btn_keys
+    assert f"pop_resched_{occ_nonprod['id']}" in all_btn_keys
+    assert f"pop_del_{occ_nonprod['id']}" in all_btn_keys
+

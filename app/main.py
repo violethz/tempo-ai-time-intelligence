@@ -1467,27 +1467,38 @@ if nav_selection == "📅 Daily Schedule":
                         dur = item.get("duration_minutes") or 30
 
                         if occ_id is not None:
-                            act_cols = st.columns([1, 1], vertical_alignment="center")
-                            with act_cols[0]:
-                                if status == "completed":
-                                    if st.button("", key=f"ds_done_{occ_id}",
-                                                 icon=":material/check_circle:",
-                                                 help="Completed (click to reopen)"):
-                                        run_status_action(reopen_occurrence, occ_id)
-                                elif status == "skipped":
-                                    if st.button("", key=f"ds_skip_{occ_id}",
-                                                 icon=":material/skip_next:",
-                                                 help="Skipped (click to reopen)"):
-                                        run_status_action(reopen_occurrence, occ_id)
-                                else:
-                                    if st.button("", key=f"ds_pending_{occ_id}",
-                                                 icon=":material/radio_button_unchecked:",
-                                                 help="Mark as complete"):
-                                        run_status_action(complete_occurrence, occ_id)
+                            is_prod = item.get("is_productive")
+                            if is_prod is None:
+                                is_prod = bool(occ.get("is_productive")) if occ.get("is_productive") is not None else default_is_productive(occ.get("category"))
 
-                            with act_cols[1]:
+                            if is_prod:
+                                act_cols = st.columns([1, 1], vertical_alignment="center")
+                                with act_cols[0]:
+                                    if status == "completed":
+                                        if st.button("", key=f"ds_done_{occ_id}",
+                                                     icon=":material/check_circle:",
+                                                     help="Completed (click to reopen)"):
+                                            run_status_action(reopen_occurrence, occ_id)
+                                    elif status == "skipped":
+                                        if st.button("", key=f"ds_skip_{occ_id}",
+                                                     icon=":material/skip_next:",
+                                                     help="Skipped (click to reopen)"):
+                                            run_status_action(reopen_occurrence, occ_id)
+                                    else:
+                                        if st.button("", key=f"ds_pending_{occ_id}",
+                                                     icon=":material/radio_button_unchecked:",
+                                                     help="Mark as complete"):
+                                            run_status_action(complete_occurrence, occ_id)
+
+                                with act_cols[1]:
+                                    pop_container = st.container()
+                            else:
+                                with st.container(horizontal=True, horizontal_alignment="right"):
+                                    pop_container = st.container()
+
+                            with pop_container:
                                 with st.popover("⋮", help="More actions"):
-                                    if status == "pending":
+                                    if status == "pending" and is_prod:
                                         if st.button("Complete with details...", key=f"pop_comp_det_{occ_id}",
                                                      icon=":material/task_alt:",
                                                      help="Record actual duration, times, and notes"):

@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
-from app.models import PlanningPreferences
+from app.models import PlanningPreferences, default_is_productive
 from app.optimizer import (
     _intervals_overlap,
     _merge_intervals,
@@ -1043,6 +1043,7 @@ def get_daily_schedule_view_items(
             "status": row.get("status", "pending"),
             "duration_minutes": dur,
             "actual_minutes": actual_min,
+            "is_productive": bool(row["is_productive"]) if row.get("is_productive") is not None else default_is_productive(row.get("category")),
             "is_unplanned": bool(row.get("is_unplanned", False)),
             "notes": row.get("notes"),
         })
