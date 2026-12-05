@@ -19,8 +19,146 @@ from app.optimizer import (
     _minutes_to_time,
     _time_to_minutes,
 )
-from app.profiles import get_availability_windows, get_preferences
+from app.database import get_connection
+from app.profiles import get_availability_windows, get_preferences, save_preferences
 from app.recurrence import existing_timed_items_on
+
+
+def get_daily_routine_overrides(target_date: str | date, db_path=None) -> dict[str, dict[str, Any]]:
+    """Return a mapping of routine_key -> override dict for target_date."""
+    d_str = target_date.isoformat() if isinstance(target_date, (date, datetime)) else str(target_date)
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, target_date, routine_type, routine_key, start_time, end_time, duration_minutes
+            FROM daily_routine_overrides
+            WHERE target_date = ?
+            """,
+            (d_str,),
+        ).fetchall()
+        return {r["routine_key"]: dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def save_daily_routine_override(
+    target_date: str | date,
+    routine_type: str,
+    routine_key: str,
+    start_time: str,
+    end_time: str,
+    duration_minutes: int | None = None,
+    db_path=None,
+) -> None:
+    """Save an override for a specific date's routine block."""
+    d_str = target_date.isoformat() if isinstance(target_date, (date, datetime)) else str(target_date)
+    if duration_minutes is None and start_time and end_time:
+        sm = int(start_time[:2]) * 60 + int(start_time[3:5])
+        em = int(end_time[:2]) * 60 + int(end_time[3:5])
+        duration_minutes = (em - sm) if em >= sm else (1440 - sm + em)
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO daily_routine_overrides (
+                    target_date, routine_type, routine_key, start_time, end_time, duration_minutes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (target_date, routine_type, routine_key) DO UPDATE SET
+                    start_time = excluded.start_time,
+                    end_time = excluded.end_time,
+                    duration_minutes = excluded.duration_minutes,
+                    updated_at = excluded.updated_at
+                """,
+                (d_str, routine_type, routine_key, start_time, end_time, duration_minutes, now_iso),
+            )
+    finally:
+        conn.close()
+
+
+def delete_daily_routine_override(
+    target_date: str | date,
+    routine_type: str,
+    routine_key: str,
+    db_path=None,
+) -> None:
+    """Reset a date's routine block back to default."""
+    d_str = target_date.isoformat() if isinstance(target_date, (date, datetime)) else str(target_date)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM daily_routine_overrides WHERE target_date = ? AND routine_type = ? AND routine_key = ?",
+                (d_str, routine_type, routine_key),
+            )
+    finally:
+        conn.close()
+
+
+def update_future_routine_preference(
+    routine_type: str,
+    routine_key: str,
+    start_time: str,
+    end_time: str,
+    duration_minutes: int,
+    db_path=None,
+) -> None:
+    """Update global planning preferences when user applies changes to future dates."""
+    prefs = get_preferences(db_path=db_path)
+    w_time = prefs.wake_up_time
+    b_time = prefs.bedtime
+    l_start = prefs.lunch_start_time
+    l_dur = prefs.lunch_duration_minutes
+    d_start = prefs.dinner_start_time
+    d_dur = prefs.dinner_duration_minutes
+    s_start = prefs.shower_start_time
+    s_dur = prefs.shower_duration_minutes
+    c_routines = list(prefs.custom_routines or [])
+
+    if routine_type == "wake_up":
+        w_time = end_time or start_time
+    elif routine_type == "bedtime":
+        b_time = start_time
+    elif routine_type == "lunch":
+        l_start = start_time
+        l_dur = duration_minutes
+    elif routine_type == "dinner":
+        d_start = start_time
+        d_dur = duration_minutes
+    elif routine_type == "shower":
+        s_start = start_time
+        s_dur = duration_minutes
+    elif routine_type == "custom":
+        new_cr = []
+        for cr in c_routines:
+            if cr.get("title") == routine_key:
+                new_cr.append({**cr, "start_time": start_time, "duration_minutes": duration_minutes})
+            else:
+                new_cr.append(cr)
+        c_routines = new_cr
+
+    save_preferences(
+        PlanningPreferences(
+            wake_up_time=w_time,
+            bedtime=b_time,
+            max_productive_minutes_per_day=prefs.max_productive_minutes_per_day,
+            preferred_focus_periods=prefs.preferred_focus_periods,
+            shower_start_time=s_start,
+            shower_duration_minutes=s_dur,
+            lunch_start_time=l_start,
+            lunch_duration_minutes=l_dur,
+            dinner_start_time=d_start,
+            dinner_duration_minutes=d_dur,
+            custom_routines=c_routines,
+            min_break_duration=prefs.min_break_duration,
+            preferred_transition_buffer=prefs.preferred_transition_buffer,
+            max_continuous_focus_duration=prefs.max_continuous_focus_duration,
+        ),
+        db_path=db_path,
+    )
 
 
 def compute_gap_free_intervals(
@@ -60,6 +198,8 @@ def get_routine_and_break_occupied_intervals(
     prefs: PlanningPreferences | None,
     avail_windows: list[Any] | None = None,
     weekday: int = 0,
+    target_date: date | None = None,
+    db_path=None,
 ) -> list[tuple[int, int]]:
     """Collect all routine blocks (lunch, dinner, shower, custom routines) and
     unavailable windows as occupied intervals.
@@ -68,25 +208,38 @@ def get_routine_and_break_occupied_intervals(
     if not prefs:
         return occupied
 
+    overrides = get_daily_routine_overrides(target_date, db_path=db_path) if target_date else {}
+
     # Lunch
-    if prefs.lunch_start_time and (prefs.lunch_duration_minutes or 0) > 0:
-        ls = _time_to_minutes(prefs.lunch_start_time)
-        occupied.append((ls, ls + prefs.lunch_duration_minutes))
+    l_ov = overrides.get("lunch")
+    l_start = l_ov["start_time"] if l_ov else prefs.lunch_start_time
+    l_dur = l_ov["duration_minutes"] if l_ov else prefs.lunch_duration_minutes
+    if l_start and (l_dur or 0) > 0:
+        ls = _time_to_minutes(l_start)
+        occupied.append((ls, ls + l_dur))
 
     # Dinner
-    if prefs.dinner_start_time and (prefs.dinner_duration_minutes or 0) > 0:
-        ds = _time_to_minutes(prefs.dinner_start_time)
-        occupied.append((ds, ds + prefs.dinner_duration_minutes))
+    d_ov = overrides.get("dinner")
+    d_start = d_ov["start_time"] if d_ov else prefs.dinner_start_time
+    d_dur = d_ov["duration_minutes"] if d_ov else prefs.dinner_duration_minutes
+    if d_start and (d_dur or 0) > 0:
+        ds = _time_to_minutes(d_start)
+        occupied.append((ds, ds + d_dur))
 
     # Shower
-    if prefs.shower_start_time and (prefs.shower_duration_minutes or 0) > 0:
-        ss = _time_to_minutes(prefs.shower_start_time)
-        occupied.append((ss, ss + prefs.shower_duration_minutes))
+    s_ov = overrides.get("shower")
+    s_start = s_ov["start_time"] if s_ov else prefs.shower_start_time
+    s_dur = s_ov["duration_minutes"] if s_ov else prefs.shower_duration_minutes
+    if s_start and (s_dur or 0) > 0:
+        ss = _time_to_minutes(s_start)
+        occupied.append((ss, ss + s_dur))
 
     # Custom routines
     for cr in (prefs.custom_routines or []):
-        c_start = cr.get("start_time")
-        c_dur = cr.get("duration_minutes") or 0
+        cr_key = cr.get("title", "Routine")
+        cr_ov = overrides.get(cr_key)
+        c_start = cr_ov["start_time"] if cr_ov else cr.get("start_time")
+        c_dur = cr_ov["duration_minutes"] if cr_ov else (cr.get("duration_minutes") or 0)
         if c_start and c_dur > 0:
             cs = _time_to_minutes(c_start)
             occupied.append((cs, cs + c_dur))
@@ -117,89 +270,145 @@ def get_routine_and_preference_intervals(
     if prefs is None:
         prefs = get_preferences(db_path=db_path)
 
-    wake_m = _time_to_minutes(prefs.wake_up_time or "08:00")
-    sleep_m = _time_to_minutes(prefs.bedtime or "22:00")
+    overrides = get_daily_routine_overrides(target_date, db_path=db_path)
+
+    # 1. Pre-wake sleep block: 00:00 -> wake_up_time
+    default_wake = prefs.wake_up_time or "08:00"
+    wake_ov = overrides.get("wake_up")
+    wake_time = (wake_ov["end_time"] or wake_ov["start_time"]) if wake_ov else default_wake
+    wake_m = _time_to_minutes(wake_time)
+
+    # Bedtime
+    default_bed = prefs.bedtime or "22:00"
+    bed_ov = overrides.get("bedtime")
+    bed_time = bed_ov["start_time"] if bed_ov else default_bed
+    sleep_m = _time_to_minutes(bed_time)
 
     routine_blocks: list[dict[str, Any]] = []
 
-    # 1. Pre-wake sleep block: 00:00 -> wake_up_time
     if wake_m > 0:
         routine_blocks.append({
             "type": "routine_sleep",
-            "title": f"🌙 Sleep / Rest (Wake-up: {prefs.wake_up_time})",
+            "title": f"🌙 Sleep / Rest (Wake-up: {wake_time})",
             "start_time": "00:00",
-            "end_time": prefs.wake_up_time,
+            "end_time": wake_time,
             "start_m": 0,
             "end_m": wake_m,
             "duration_minutes": wake_m,
             "badge": "Sleep / Rest",
             "is_routine": True,
             "is_fixed": True,
+            "routine_type": "wake_up",
+            "routine_key": "wake_up",
+            "routine_icon": "🌙",
+            "routine_name": "Wake-up / Sleep",
+            "default_time": f"00:00–{default_wake}",
+            "is_overridden": bool(wake_ov),
         })
 
     # 2. Shower routine
-    if prefs.shower_start_time and prefs.shower_duration_minutes and prefs.shower_duration_minutes > 0:
-        ss_m = _time_to_minutes(prefs.shower_start_time)
-        se_m = min(1440, ss_m + prefs.shower_duration_minutes)
+    s_ov = overrides.get("shower")
+    default_ss = prefs.shower_start_time
+    default_sdur = prefs.shower_duration_minutes or 0
+    shower_start = s_ov["start_time"] if s_ov else default_ss
+    shower_dur = s_ov["duration_minutes"] if s_ov else default_sdur
+    if shower_start and shower_dur and shower_dur > 0:
+        ss_m = _time_to_minutes(shower_start)
+        se_m = min(1440, ss_m + shower_dur)
+        default_se = _minutes_to_time(_time_to_minutes(default_ss) + default_sdur) if default_ss and default_sdur else ""
         routine_blocks.append({
             "type": "routine_personal",
-            "title": f"🚿 Shower ({prefs.shower_duration_minutes}m)",
-            "start_time": prefs.shower_start_time,
+            "title": f"🚿 Shower ({shower_dur}m)",
+            "start_time": shower_start,
             "end_time": _minutes_to_time(se_m),
             "start_m": ss_m,
             "end_m": se_m,
-            "duration_minutes": prefs.shower_duration_minutes,
+            "duration_minutes": shower_dur,
             "badge": "Protected Routine",
             "is_routine": True,
             "is_fixed": True,
+            "routine_type": "shower",
+            "routine_key": "shower",
+            "routine_icon": "🚿",
+            "routine_name": "Shower",
+            "default_time": f"{default_ss}–{default_se}",
+            "is_overridden": bool(s_ov),
         })
 
     # 3. Lunch break
-    if prefs.lunch_start_time and prefs.lunch_duration_minutes > 0:
-        ls_m = _time_to_minutes(prefs.lunch_start_time)
-        le_m = min(1440, ls_m + prefs.lunch_duration_minutes)
+    l_ov = overrides.get("lunch")
+    default_ls = prefs.lunch_start_time
+    default_ldur = prefs.lunch_duration_minutes or 0
+    lunch_start = l_ov["start_time"] if l_ov else default_ls
+    lunch_dur = l_ov["duration_minutes"] if l_ov else default_ldur
+    if lunch_start and lunch_dur and lunch_dur > 0:
+        ls_m = _time_to_minutes(lunch_start)
+        le_m = min(1440, ls_m + lunch_dur)
+        default_le = _minutes_to_time(_time_to_minutes(default_ls) + default_ldur) if default_ls and default_ldur else ""
         routine_blocks.append({
             "type": "routine_meal",
-            "title": f"🍽️ Lunch Break ({prefs.lunch_duration_minutes}m)",
-            "start_time": prefs.lunch_start_time,
+            "title": f"🍽️ Lunch Break ({lunch_dur}m)",
+            "start_time": lunch_start,
             "end_time": _minutes_to_time(le_m),
             "start_m": ls_m,
             "end_m": le_m,
-            "duration_minutes": prefs.lunch_duration_minutes,
+            "duration_minutes": lunch_dur,
             "badge": "Protected Routine",
             "is_routine": True,
             "is_fixed": True,
+            "routine_type": "lunch",
+            "routine_key": "lunch",
+            "routine_icon": "🍴",
+            "routine_name": "Lunch",
+            "default_time": f"{default_ls}–{default_le}",
+            "is_overridden": bool(l_ov),
         })
 
     # 4. Dinner break
-    if prefs.dinner_start_time and prefs.dinner_duration_minutes > 0:
-        ds_m = _time_to_minutes(prefs.dinner_start_time)
-        de_m = min(1440, ds_m + prefs.dinner_duration_minutes)
+    d_ov = overrides.get("dinner")
+    default_ds = prefs.dinner_start_time
+    default_ddur = prefs.dinner_duration_minutes or 0
+    dinner_start = d_ov["start_time"] if d_ov else default_ds
+    dinner_dur = d_ov["duration_minutes"] if d_ov else default_ddur
+    if dinner_start and dinner_dur and dinner_dur > 0:
+        ds_m = _time_to_minutes(dinner_start)
+        de_m = min(1440, ds_m + dinner_dur)
+        default_de = _minutes_to_time(_time_to_minutes(default_ds) + default_ddur) if default_ds and default_ddur else ""
         routine_blocks.append({
             "type": "routine_meal",
-            "title": f"🍽️ Dinner Break ({prefs.dinner_duration_minutes}m)",
-            "start_time": prefs.dinner_start_time,
+            "title": f"🍽️ Dinner ({dinner_dur}m)",
+            "start_time": dinner_start,
             "end_time": _minutes_to_time(de_m),
             "start_m": ds_m,
             "end_m": de_m,
-            "duration_minutes": prefs.dinner_duration_minutes,
+            "duration_minutes": dinner_dur,
             "badge": "Protected Routine",
             "is_routine": True,
             "is_fixed": True,
+            "routine_type": "dinner",
+            "routine_key": "dinner",
+            "routine_icon": "🍽️",
+            "routine_name": "Dinner",
+            "default_time": f"{default_ds}–{default_de}",
+            "is_overridden": bool(d_ov),
         })
 
     # 5. Custom daily routines
     for cr in (prefs.custom_routines or []):
-        c_start = cr.get("start_time")
-        c_dur = cr.get("duration_minutes") or 0
-        if c_start and c_dur > 0:
+        cr_title = cr.get("title", "Routine")
+        cr_ov = overrides.get(cr_title)
+        default_cs = cr.get("start_time")
+        default_cdur = cr.get("duration_minutes") or 0
+        c_start = cr_ov["start_time"] if cr_ov else default_cs
+        c_dur = cr_ov["duration_minutes"] if cr_ov else default_cdur
+        if c_start and c_dur and c_dur > 0:
             cs_m = _time_to_minutes(c_start)
             ce_m = min(1440, cs_m + c_dur)
             icon = cr.get("icon", "✨")
-            title = cr.get("title", "Routine")
+            default_ce = _minutes_to_time(_time_to_minutes(default_cs) + default_cdur) if default_cs and default_cdur else ""
             routine_blocks.append({
                 "type": "routine_custom",
-                "title": f"{icon} {title} ({c_dur}m)",
+                "title": f"{icon} {cr_title} ({c_dur}m)",
                 "start_time": c_start,
                 "end_time": _minutes_to_time(ce_m),
                 "start_m": cs_m,
@@ -208,14 +417,20 @@ def get_routine_and_preference_intervals(
                 "badge": "Protected Routine",
                 "is_routine": True,
                 "is_fixed": True,
+                "routine_type": "custom",
+                "routine_key": cr_title,
+                "routine_icon": icon,
+                "routine_name": cr_title,
+                "default_time": f"{default_cs}–{default_ce}",
+                "is_overridden": bool(cr_ov),
             })
 
-    # 4. Post-bedtime sleep block: bedtime -> 24:00
+    # 6. Post-bedtime sleep block: bedtime -> 24:00
     if sleep_m < 1440:
         routine_blocks.append({
             "type": "routine_sleep",
-            "title": f"🌙 Sleep / Rest (Bedtime: {prefs.bedtime})",
-            "start_time": prefs.bedtime,
+            "title": f"🌙 Sleep / Rest (Bedtime: {bed_time})",
+            "start_time": bed_time,
             "end_time": "24:00",
             "start_m": sleep_m,
             "end_m": 1440,
@@ -223,6 +438,12 @@ def get_routine_and_preference_intervals(
             "badge": "Sleep / Rest",
             "is_routine": True,
             "is_fixed": True,
+            "routine_type": "bedtime",
+            "routine_key": "bedtime",
+            "routine_icon": "🌙",
+            "routine_name": "Bedtime / Sleep",
+            "default_time": f"{default_bed}–24:00",
+            "is_overridden": bool(bed_ov),
         })
 
     # 5. Availability Windows for target_date's weekday
@@ -417,7 +638,9 @@ def compute_integrated_daily_timeline(
     # Insert buffers / breaks between tasks within genuinely free intervals
     allocated_buffer_intervals: list[tuple[int, int]] = []
     avail_windows = get_availability_windows(db_path=db_path)
-    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
+    routine_occupied = get_routine_and_break_occupied_intervals(
+        prefs, avail_windows=avail_windows, weekday=target_date.weekday(), target_date=target_date, db_path=db_path
+    )
 
     for i in range(len(day_tasks) - 1):
         curr_e = day_tasks[i]["end_m"]
@@ -553,7 +776,9 @@ def get_daily_schedule_view_items(
         prefs = get_preferences(db_path=db_path)
 
     avail_windows = get_availability_windows(db_path=db_path)
-    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
+    routine_occupied = get_routine_and_break_occupied_intervals(
+        prefs, avail_windows=avail_windows, weekday=target_date.weekday(), target_date=target_date, db_path=db_path
+    )
 
     wake_time = prefs.wake_up_time or "08:00"
     bed_time = prefs.bedtime or "22:00"
@@ -759,7 +984,7 @@ def get_daily_schedule_view_items(
                     "sort_m": rem_s + 0.05,
                     "start_m": rem_s,
                     "end_m": f_e,
-                    "is_routine": True,
+                    "is_routine": False,
                     "duration_minutes": rem_dur,
                 })
 
@@ -958,11 +1183,23 @@ def find_slot_conflicts(
         if _intervals_overlap(s, e, o_s, o_e):
             conflicts.append(f"Overlaps '{item['title']}' ({item['start']}–{item['end']}).")
 
+    overrides = get_daily_routine_overrides(target_date, db_path=db_path)
+    l_ov = overrides.get("lunch")
+    d_ov = overrides.get("dinner")
+    s_ov = overrides.get("shower")
+
     blocks = [
-        ("Lunch", prefs.lunch_start_time, prefs.lunch_duration_minutes),
-        ("Dinner", prefs.dinner_start_time, prefs.dinner_duration_minutes),
-        ("Shower", prefs.shower_start_time, prefs.shower_duration_minutes),
-    ] + [(cr.get("title", "Routine"), cr.get("start_time"), cr.get("duration_minutes")) for cr in (prefs.custom_routines or [])]
+        ("Lunch", l_ov["start_time"] if l_ov else prefs.lunch_start_time, l_ov["duration_minutes"] if l_ov else prefs.lunch_duration_minutes),
+        ("Dinner", d_ov["start_time"] if d_ov else prefs.dinner_start_time, d_ov["duration_minutes"] if d_ov else prefs.dinner_duration_minutes),
+        ("Shower", s_ov["start_time"] if s_ov else prefs.shower_start_time, s_ov["duration_minutes"] if s_ov else prefs.shower_duration_minutes),
+    ] + [
+        (
+            cr.get("title", "Routine"),
+            overrides.get(cr.get("title", "Routine"))["start_time"] if cr.get("title", "Routine") in overrides else cr.get("start_time"),
+            overrides.get(cr.get("title", "Routine"))["duration_minutes"] if cr.get("title", "Routine") in overrides else cr.get("duration_minutes"),
+        )
+        for cr in (prefs.custom_routines or [])
+    ]
     for label, b_start, b_dur in blocks:
         if b_start and b_dur:
             b_s = _time_to_minutes(b_start)
@@ -1000,8 +1237,16 @@ def compute_day_time_accounting(
     if prefs is None:
         prefs = get_preferences(db_path=db_path)
 
-    wake_m = _time_to_minutes(prefs.wake_up_time or "07:00")
-    bed_m = _time_to_minutes(prefs.bedtime or "23:00")
+    overrides = get_daily_routine_overrides(target_date, db_path=db_path)
+
+    wake_ov = overrides.get("wake_up")
+    wake_time = (wake_ov["end_time"] or wake_ov["start_time"]) if wake_ov else (prefs.wake_up_time or "07:00")
+    wake_m = _time_to_minutes(wake_time)
+
+    bed_ov = overrides.get("bedtime")
+    bed_time = bed_ov["start_time"] if bed_ov else (prefs.bedtime or "23:00")
+    bed_m = _time_to_minutes(bed_time)
+
     if bed_m <= wake_m:
         bed_m = 1440
 
@@ -1015,16 +1260,24 @@ def compute_day_time_accounting(
     waking_minutes = max(0, bed_m - wake_m)
 
     # 2. Meal intervals within waking window
+    l_ov = overrides.get("lunch")
+    l_start = l_ov["start_time"] if l_ov else prefs.lunch_start_time
+    l_dur = l_ov["duration_minutes"] if l_ov else prefs.lunch_duration_minutes
+
+    d_ov = overrides.get("dinner")
+    d_start = d_ov["start_time"] if d_ov else prefs.dinner_start_time
+    d_dur = d_ov["duration_minutes"] if d_ov else prefs.dinner_duration_minutes
+
     meal_intervals: list[tuple[int, int]] = []
-    if prefs.lunch_start_time and prefs.lunch_duration_minutes:
-        ls = _time_to_minutes(prefs.lunch_start_time)
-        le = min(1440, ls + prefs.lunch_duration_minutes)
+    if l_start and l_dur:
+        ls = _time_to_minutes(l_start)
+        le = min(1440, ls + l_dur)
         if wake_m <= ls < bed_m:
             meal_intervals.append((max(wake_m, ls), min(bed_m, le)))
 
-    if prefs.dinner_start_time and prefs.dinner_duration_minutes:
-        ds = _time_to_minutes(prefs.dinner_start_time)
-        de = min(1440, ds + prefs.dinner_duration_minutes)
+    if d_start and d_dur:
+        ds = _time_to_minutes(d_start)
+        de = min(1440, ds + d_dur)
         if wake_m <= ds < bed_m:
             meal_intervals.append((max(wake_m, ds), min(bed_m, de)))
 
@@ -1032,10 +1285,14 @@ def compute_day_time_accounting(
     meal_minutes = sum(e - s for s, e in merged_meals)
 
     # Shower intervals
+    s_ov = overrides.get("shower")
+    s_start = s_ov["start_time"] if s_ov else prefs.shower_start_time
+    s_dur = s_ov["duration_minutes"] if s_ov else prefs.shower_duration_minutes
+
     shower_intervals: list[tuple[int, int]] = []
-    if prefs.shower_start_time and prefs.shower_duration_minutes:
-        ss = _time_to_minutes(prefs.shower_start_time)
-        se = min(1440, ss + prefs.shower_duration_minutes)
+    if s_start and s_dur:
+        ss = _time_to_minutes(s_start)
+        se = min(1440, ss + s_dur)
         if wake_m <= ss < bed_m:
             shower_intervals.append((max(wake_m, ss), min(bed_m, se)))
     merged_shower = _merge_intervals(shower_intervals)
@@ -1044,9 +1301,13 @@ def compute_day_time_accounting(
     # Custom routine intervals
     custom_routine_intervals: list[tuple[int, int]] = []
     for cr in (prefs.custom_routines or []):
-        if cr.get("start_time") and cr.get("duration_minutes"):
-            cs = _time_to_minutes(cr["start_time"])
-            ce = min(1440, cs + int(cr["duration_minutes"]))
+        cr_key = cr.get("title", "Routine")
+        cr_ov = overrides.get(cr_key)
+        c_start = cr_ov["start_time"] if cr_ov else cr.get("start_time")
+        c_dur = cr_ov["duration_minutes"] if cr_ov else (cr.get("duration_minutes") or 0)
+        if c_start and c_dur:
+            cs = _time_to_minutes(c_start)
+            ce = min(1440, cs + int(c_dur))
             if wake_m <= cs < bed_m:
                 custom_routine_intervals.append((max(wake_m, cs), min(bed_m, ce)))
     merged_custom_routines = _merge_intervals(custom_routine_intervals)
@@ -1140,7 +1401,9 @@ def compute_day_time_accounting(
 
     all_day_tasks.sort(key=lambda x: x[0])
     avail_windows = get_availability_windows(db_path=db_path)
-    routine_occupied = get_routine_and_break_occupied_intervals(prefs, avail_windows=avail_windows, weekday=target_date.weekday())
+    routine_occupied = get_routine_and_break_occupied_intervals(
+        prefs, avail_windows=avail_windows, weekday=target_date.weekday(), target_date=target_date, db_path=db_path
+    )
     buffer_pref = prefs.preferred_transition_buffer or 0
     buffer_intervals: list[tuple[int, int]] = []
     if buffer_pref > 0 and len(all_day_tasks) > 1:

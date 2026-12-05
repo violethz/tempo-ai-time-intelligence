@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime
 
 from app.database import get_connection
+from app.models import default_is_productive
 
 
 def _validate_time_format(time_str: str | None) -> None:
@@ -192,6 +193,7 @@ def record_unplanned_activity(
     end_time: str | None = None,
     notes: str | None = None,
     goal_id: int | None = None,
+    is_productive: bool | None = None,
     db_path=None,
 ) -> int:
     """Retrospectively log an unplanned activity as a completed task with actual history.
@@ -217,14 +219,15 @@ def record_unplanned_activity(
     try:
         with conn:
             now_iso = datetime.now().isoformat(timespec="seconds")
+            prod_val = 1 if (is_productive if is_productive is not None else default_is_productive(category)) else 0
             # 1. Create task marked as unplanned
             cur = conn.execute(
                 """
                 INSERT INTO tasks (
                     title, description, category, priority, estimated_minutes,
                     task_type, recurrence_rule, created_at, is_active,
-                    start_date, end_date, is_fixed, goal_id, is_unplanned
-                ) VALUES (?, ?, ?, ?, ?, 'one_time', 'none', ?, 1, ?, ?, 0, ?, 1)
+                    start_date, end_date, is_fixed, goal_id, is_unplanned, is_productive
+                ) VALUES (?, ?, ?, ?, ?, 'one_time', 'none', ?, 1, ?, ?, 0, ?, 1, ?)
                 """,
                 (
                     title.strip(),
@@ -236,6 +239,7 @@ def record_unplanned_activity(
                     target_date,
                     target_date,
                     goal_id,
+                    prod_val,
                 ),
             )
             task_id = cur.lastrowid

@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     earliest_start_time TEXT,   -- HH:MM (for flexible tasks)
     latest_end_time     TEXT,   -- HH:MM (for flexible tasks)
     goal_id             INTEGER REFERENCES goals (id) ON DELETE SET NULL,
-    is_unplanned        INTEGER NOT NULL DEFAULT 0 CHECK (is_unplanned IN (0, 1))
+    is_unplanned        INTEGER NOT NULL DEFAULT 0 CHECK (is_unplanned IN (0, 1)),
+    is_productive       INTEGER CHECK (is_productive IS NULL OR is_productive IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS task_occurrences (
@@ -237,6 +238,23 @@ CREATE TABLE IF NOT EXISTS applied_routine_tasks (
 
 CREATE INDEX IF NOT EXISTS idx_applied_routine_tasks_task
     ON applied_routine_tasks (task_id);
+
+-- Daily Routine Overrides per date (Step 19)
+CREATE TABLE IF NOT EXISTS daily_routine_overrides (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_date      TEXT    NOT NULL,  -- YYYY-MM-DD
+    routine_type     TEXT    NOT NULL,  -- 'wake_up', 'bedtime', 'lunch', 'dinner', 'shower', 'custom'
+    routine_key      TEXT    NOT NULL,  -- e.g. 'lunch', 'dinner', 'shower', 'wake_up', 'bedtime', or custom routine title
+    start_time       TEXT,              -- HH:MM
+    end_time         TEXT,              -- HH:MM
+    duration_minutes INTEGER,
+    created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    UNIQUE (target_date, routine_type, routine_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_routine_overrides_date
+    ON daily_routine_overrides (target_date);
 """
 
 DEFAULT_WELLBEING_ITEMS = [
@@ -291,6 +309,8 @@ def _migrate_database(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE tasks ADD COLUMN goal_id INTEGER REFERENCES goals (id) ON DELETE SET NULL")
     if "is_unplanned" not in task_columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN is_unplanned INTEGER NOT NULL DEFAULT 0 CHECK (is_unplanned IN (0, 1))")
+    if "is_productive" not in task_columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN is_productive INTEGER CHECK (is_productive IS NULL OR is_productive IN (0, 1))")
 
     # Task occurrences migrations
     cursor_occ = conn.execute("PRAGMA table_info(task_occurrences)")

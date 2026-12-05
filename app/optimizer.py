@@ -14,7 +14,7 @@ from typing import Any, Optional
 from ortools.sat.python import cp_model
 
 from app.database import get_connection
-from app.models import PlanningContext
+from app.models import PlanningContext, default_is_productive
 from app.scheduling import (
     ScheduleProposal,
     _intervals_overlap,
@@ -343,13 +343,15 @@ def optimize_daily_schedule(
     for f in planning_context.fixed_commitments:
         if f.get("status") != "skipped" and f.get("start_time") and f.get("end_time"):
             dur = f.get("estimated_minutes") or (_time_to_minutes(f["end_time"]) - _time_to_minutes(f["start_time"]))
-            if dur > 0:
+            f_prod = bool(f["is_productive"]) if f.get("is_productive") is not None else default_is_productive(f.get("category"))
+            if dur > 0 and f_prod:
                 existing_productive_min += dur
 
     for c in planning_context.completed_and_skipped:
         if c.get("status") == "completed" and c.get("start_time") and c.get("end_time"):
             dur = c.get("estimated_minutes") or (_time_to_minutes(c["end_time"]) - _time_to_minutes(c["start_time"]))
-            if dur > 0:
+            c_prod = bool(c["is_productive"]) if c.get("is_productive") is not None else default_is_productive(c.get("category"))
+            if dur > 0 and c_prod:
                 existing_productive_min += dur
 
     effective_max_productive = max(0, max_productive_min - existing_productive_min)
@@ -442,6 +444,12 @@ def optimize_daily_schedule(
             earliest_m = _time_to_minutes(orig_start)
             latest_m = earliest_m + dur
 
+        is_prod = (
+            bool(task_item["is_productive"])
+            if task_item.get("is_productive") is not None
+            else default_is_productive(task_item.get("category"))
+        )
+
         candidates.append({
             "task_id": t_id,
             "occurrence_id": occ_id,
@@ -449,6 +457,7 @@ def optimize_daily_schedule(
             "duration": dur,
             "priority": task_item.get("priority", "medium"),
             "category": task_item.get("category", "general"),
+            "is_productive": is_prod,
             "is_focus": is_focus_task,
             "earliest_m": earliest_m,
             "latest_m": latest_m,
@@ -528,7 +537,8 @@ def optimize_daily_schedule(
                     term += focus_match_var * weights.get("focus_period_match", 200)
 
         objective_terms.append(term)
-        productive_durations.append(presence_var * dur)
+        if c.get("is_productive", True):
+            productive_durations.append(presence_var * dur)
 
         candidate_vars.append({
             "candidate": c,

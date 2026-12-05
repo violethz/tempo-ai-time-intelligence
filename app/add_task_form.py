@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timedelta
 import streamlit as st
 
 from app.goals import list_goals
-from app.models import TaskCreate
+from app.models import STANDARD_CATEGORIES, TaskCreate, default_is_productive
 from app.recurrence import generate_occurrences
 from app.tasks import create_task, sync_duration, sync_end_time
 from app.timeline import find_slot_conflicts
@@ -144,6 +144,15 @@ def render_add_task_form(target_date: date, start_time: str | None = None, durat
         on_change=_on_atd_start_or_dur_change,
     )
 
+    category_col, prod_col = st.columns([3, 2], vertical_alignment="bottom")
+    category = category_col.selectbox("Category", STANDARD_CATEGORIES, index=0, key="atd_category")
+    is_productive = prod_col.checkbox(
+        "Counts as productive",
+        value=default_is_productive(category),
+        key=f"atd_prod_{category}",
+        help="Whether this activity counts toward your daily productive time budget.",
+    )
+
     preferred_time = None
     if has_preferred_time:
         if "atd_end_time" not in st.session_state:
@@ -181,6 +190,7 @@ def render_add_task_form(target_date: date, start_time: str | None = None, durat
         try:
             task = TaskCreate(
                 title=title.strip(),
+                category=category,
                 priority=priority,
                 estimated_minutes=int(duration_minutes),
                 task_type=task_type,
@@ -193,6 +203,7 @@ def render_add_task_form(target_date: date, start_time: str | None = None, durat
                 earliest_start_time=add_earliest,
                 latest_end_time=add_latest,
                 goal_id=add_selected_goal,
+                is_productive=is_productive,
             )
 
             create_task(task)

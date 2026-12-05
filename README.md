@@ -191,6 +191,19 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - Read-only parameterized queries.
   - Sub-35ms query execution even across 3 years (1,000+ days) of daily activity records.
 
+### 14. Routine Overrides & Activity Classification (Step 19)
+- **Daily Routine Overrides from Daily Schedule**:
+  - Edit icon (`:material/edit:`) directly on routine blocks (Sleep/Wake-up, Shower, Lunch, Dinner, Custom Routines) in the Daily Schedule.
+  - Interactive "Edit Routine" dialog allowing modification of start and end times.
+  - Scope selection: apply changes to *This date only* (persisted in SQLite `daily_routine_overrides`) or *This date and future dates* (updates `planning_preferences`).
+  - Overridden routine blocks display a green `Modified` badge and can be reset back to default with one click.
+  - 24-hour daily time accounting, slot conflict detection, and buffer computations automatically reflect date-specific routine overrides.
+- **Activity Categories and Productive Time**:
+  - 8 standard categories: `Work & Career`, `Learning`, `Household Chores`, `Health & Wellbeing`, `Hobbies & Leisure`, `Social & Family`, `Personal Care`, and `Rest`.
+  - Independent `is_productive` classification: user override toggle when creating, editing, or logging tasks.
+  - Sensible defaults: Household Chores, Personal Care, and Rest default to non-productive; Work & Career, Learning, Health & Wellbeing, etc. default to productive.
+  - Non-productive activities strictly occupy calendar time, participate in conflict detection, and participate in mathematical CP-SAT scheduling optimization without consuming daily productive limits.
+
 ---
 
 ## Installation & Setup

@@ -9,6 +9,31 @@ from datetime import datetime
 from typing import Any, Optional
 
 
+STANDARD_CATEGORIES = [
+    "Work & Career",
+    "Learning",
+    "Household Chores",
+    "Health & Wellbeing",
+    "Hobbies & Leisure",
+    "Social & Family",
+    "Personal Care",
+    "Rest",
+]
+
+DEFAULT_NON_PRODUCTIVE_CATEGORIES = {
+    "Household Chores",
+    "Personal Care",
+    "Rest",
+}
+
+
+def default_is_productive(category: str | None) -> bool:
+    """Return whether an activity category defaults to productive time for workload accounting."""
+    if not category:
+        return True
+    return category not in DEFAULT_NON_PRODUCTIVE_CATEGORIES
+
+
 @dataclass
 class TaskCreate:
     """Input data required to create a new task."""
@@ -30,6 +55,7 @@ class TaskCreate:
     latest_end_time: str | None = None
     goal_id: int | None = None
     is_unplanned: bool = False
+    is_productive: bool | None = None
 
 
 @dataclass
@@ -56,6 +82,7 @@ class Task:
     latest_end_time: str | None = None
     goal_id: int | None = None
     is_unplanned: bool = False
+    is_productive: bool | None = None
 
 
 def task_from_row(row: sqlite3.Row) -> Task:
@@ -82,6 +109,7 @@ def task_from_row(row: sqlite3.Row) -> Task:
         latest_end_time=row["latest_end_time"] if "latest_end_time" in row_keys else None,
         goal_id=row["goal_id"] if "goal_id" in row_keys else None,
         is_unplanned=bool(row["is_unplanned"]) if "is_unplanned" in row_keys and row["is_unplanned"] is not None else False,
+        is_productive=bool(row["is_productive"]) if "is_productive" in row_keys and row["is_productive"] is not None else None,
     )
 
 

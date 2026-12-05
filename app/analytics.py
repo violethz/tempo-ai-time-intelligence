@@ -22,6 +22,7 @@ from app.analytics_models import (
     WellbeingAnalytics,
 )
 from app.database import get_connection
+from app.models import default_is_productive
 from app.profiles import get_preferences
 
 CATEGORY_COLORS = {
@@ -176,6 +177,7 @@ def get_raw_activities(start_date: str, end_date: str, db_path=None) -> list[dic
                 t.task_type,
                 t.goal_id,
                 t.is_unplanned,
+                t.is_productive,
                 g.title AS goal_title,
                 g.category AS goal_category,
                 h.id AS history_id,
@@ -233,7 +235,7 @@ def get_raw_activities(start_date: str, end_date: str, db_path=None) -> list[dic
                 "actual_minutes": act_mins,
                 "duration_source": r["duration_source"] or ("recorded" if act_mins is not None else "unknown"),
                 "notes": r["completion_notes"],
-                "is_productive": is_productive_category(r["category"]),
+                "is_productive": bool(r["is_productive"]) if "is_productive" in r.keys() and r["is_productive"] is not None else default_is_productive(r["category"]),
             })
         return activities
     finally:

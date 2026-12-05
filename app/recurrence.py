@@ -765,6 +765,7 @@ def get_occurrences(
                 COALESCE(o.latest_end_time, t.latest_end_time) AS latest_end_time,
                 t.goal_id,
                 COALESCE(t.is_unplanned, 0) AS is_unplanned,
+                t.is_productive,
                 h.actual_minutes,
                 h.actual_start,
                 h.actual_end,

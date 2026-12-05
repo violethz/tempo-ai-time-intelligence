@@ -34,6 +34,7 @@ EDITABLE_FIELDS = {
     "earliest_start_time",
     "latest_end_time",
     "goal_id",
+    "is_productive",
 }
 
 
@@ -234,9 +235,10 @@ def insert_task(conn, data: TaskCreate) -> int:
             earliest_start_time,
             latest_end_time,
             goal_id,
-            is_unplanned
+            is_unplanned,
+            is_productive
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             data.title.strip(),
@@ -256,6 +258,7 @@ def insert_task(conn, data: TaskCreate) -> int:
             data.latest_end_time,
             data.goal_id,
             1 if getattr(data, "is_unplanned", False) else 0,
+            (1 if data.is_productive else 0) if getattr(data, "is_productive", None) is not None else None,
         ),
     )
 
@@ -424,6 +427,8 @@ def update_task(
         db_changes["title"] = proposed.title.strip()
     if "is_fixed" in db_changes:
         db_changes["is_fixed"] = 1 if db_changes["is_fixed"] else 0
+    if "is_productive" in db_changes:
+        db_changes["is_productive"] = (1 if db_changes["is_productive"] else 0) if db_changes["is_productive"] is not None else None
 
     columns = ", ".join(
         f"{field} = ?" for field in db_changes

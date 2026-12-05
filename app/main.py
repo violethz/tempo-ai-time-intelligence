@@ -53,6 +53,8 @@ from app.history import (
     update_occurrence_history,
 )
 from app.models import (
+    DEFAULT_NON_PRODUCTIVE_CATEGORIES,
+    STANDARD_CATEGORIES,
     VALID_ROLES,
     AvailabilityWindow,
     DailyReflection,
@@ -60,6 +62,7 @@ from app.models import (
     PlanningPreferences,
     TaskCreate,
     UserProfile,
+    default_is_productive,
 )
 from app.optimizer import (
     OptimizationConfig,
@@ -119,6 +122,7 @@ from app.tasks import (
 from app.timeline import (
     compute_day_time_accounting,
     compute_integrated_daily_timeline,
+    delete_daily_routine_override,
     format_duration_display,
     find_current_item_index,
     find_slot_conflicts,
@@ -127,6 +131,8 @@ from app.timeline import (
     render_preferences_summary_bar,
     render_routine_card,
     resolve_timezone,
+    save_daily_routine_override,
+    update_future_routine_preference,
 )
 from app.wellbeing import (
     add_wellbeing_item,
@@ -580,10 +586,24 @@ if nav_selection == "📅 Daily Schedule":
             value=task.description or "",
             help="Optional description for this task.",
         )
-        new_category = st.text_input(
+        cat_options = list(STANDARD_CATEGORIES)
+        if task.category and task.category not in cat_options:
+            cat_options.append(task.category)
+        cur_cat_idx = cat_options.index(task.category) if task.category in cat_options else 0
+
+        c_cat, c_prod = st.columns([3, 2], vertical_alignment="bottom")
+        new_category = c_cat.selectbox(
             "Category",
-            value=task.category or "",
-            help="Optional category (e.g., work, health, project).",
+            cat_options,
+            index=cur_cat_idx,
+            key=f"edit_cat_{task_id}",
+        )
+        init_prod = task.is_productive if task.is_productive is not None else default_is_productive(new_category)
+        new_is_prod = c_prod.checkbox(
+            "Counts as productive",
+            value=init_prod,
+            key=f"edit_prod_{task_id}",
+            help="Whether this activity counts toward your daily productive time budget.",
         )
 
         priority_options = ["low", "medium", "high"]
@@ -790,6 +810,8 @@ if nav_selection == "📅 Daily Schedule":
             cat_value = new_category.strip() or None
             if cat_value != task.category:
                 changes["category"] = cat_value
+            if new_is_prod != task.is_productive:
+                changes["is_productive"] = new_is_prod
 
             if new_priority != task.priority:
                 changes["priority"] = new_priority
@@ -1015,13 +1037,93 @@ if nav_selection == "📅 Daily Schedule":
             st.rerun()
 
 
+    @st.dialog("Edit Routine")
+    def edit_routine_dialog(
+        target_date: str,
+        routine_type: str,
+        routine_key: str,
+        routine_name: str,
+        routine_icon: str,
+        current_start: str,
+        current_end: str,
+        default_start: str,
+        default_end: str,
+        is_overridden: bool = False,
+    ):
+        st.caption("Daily Schedule · Edit Routine")
+        st.subheader(f"{routine_icon} {routine_name}")
+
+        c_s, c_e = st.columns(2)
+        s_val = c_s.text_input("Start time", value=current_start or "", key=f"ert_s_{routine_key}")
+        e_val = c_e.text_input("End time", value=current_end or "", key=f"ert_e_{routine_key}")
+
+        st.caption(f"Default routine: {default_start}–{default_end}")
+
+        st.markdown("**Apply changes to**")
+        scope = st.radio(
+            "Apply changes to",
+            ["This date only", "This date and future dates"],
+            index=0,
+            label_visibility="collapsed",
+            key=f"ert_scope_{routine_key}",
+        )
+
+        b_cols = st.columns([3, 2, 2] if is_overridden else [3, 2])
+        if b_cols[0].button("Save changes", type="primary", use_container_width=True):
+            try:
+                s_t = s_val.strip()
+                e_t = e_val.strip()
+                datetime.strptime(s_t, "%H:%M")
+                datetime.strptime(e_t, "%H:%M")
+                sm = int(s_t[:2]) * 60 + int(s_t[3:5])
+                em = int(e_t[:2]) * 60 + int(e_t[3:5])
+                dur = (em - sm) if em >= sm else (1440 - sm + em)
+
+                if scope == "This date only":
+                    save_daily_routine_override(
+                        target_date,
+                        routine_type,
+                        routine_key,
+                        start_time=s_t,
+                        end_time=e_t,
+                        duration_minutes=dur,
+                    )
+                    st.session_state["task_completed_msg"] = f"Routine '{routine_name}' updated for {target_date}."
+                else:
+                    update_future_routine_preference(
+                        routine_type,
+                        routine_key,
+                        start_time=s_t,
+                        end_time=e_t,
+                        duration_minutes=dur,
+                    )
+                    delete_daily_routine_override(target_date, routine_type, routine_key)
+                    st.session_state["task_completed_msg"] = f"Routine '{routine_name}' updated for future dates."
+                st.rerun()
+            except ValueError:
+                st.error("Times must be in valid HH:MM format (e.g. 13:00).")
+
+        if is_overridden:
+            if b_cols[1].button("Reset to default", use_container_width=True):
+                delete_daily_routine_override(target_date, routine_type, routine_key)
+                st.session_state["task_completed_msg"] = f"Routine '{routine_name}' reset to default for {target_date}."
+                st.rerun()
+            if b_cols[2].button("Cancel", use_container_width=True):
+                st.rerun()
+        else:
+            if b_cols[1].button("Cancel", use_container_width=True):
+                st.rerun()
+
+
     @st.dialog("Log unplanned activity")
     def log_unplanned_activity_dialog(target_date):
         st.caption(f"Date: **{target_date}**")
         st.info("Record an activity that occurred outside of your planned schedule.")
 
         title = st.text_input("Activity title", placeholder="e.g. Unexpected call, Extra drum practice", key="unplan_title")
-        category = st.text_input("Category", value="general", key="unplan_cat")
+        c_cat, c_prod = st.columns([3, 2], vertical_alignment="bottom")
+        category = c_cat.selectbox("Category", STANDARD_CATEGORIES, index=0, key="unplan_cat")
+        is_prod = c_prod.checkbox("Counts as productive", value=default_is_productive(category), key=f"unplan_prod_{category}")
         dur = st.number_input("Duration (minutes)", min_value=1, max_value=1440, value=30, step=5, key="unplan_dur")
         c_ts, c_te = st.columns(2)
         st_t = c_ts.text_input("Start time (HH:MM, optional)", key="unplan_st")
@@ -1047,6 +1149,7 @@ if nav_selection == "📅 Daily Schedule":
                     end_time=et_t.strip() if et_t else None,
                     notes=notes.strip() if notes else None,
                     goal_id=sel_goal,
+                    is_productive=is_prod,
                 )
             except ValueError as exc:
                 st.error(str(exc))
@@ -1160,6 +1263,7 @@ if nav_selection == "📅 Daily Schedule":
         "edit_history": edit_history_dialog,
         "delete": confirm_delete_occurrence_or_task,
         "archive": confirm_archive_task,
+        "edit_routine": edit_routine_dialog,
     }
     pending_dialog = st.session_state.pop("ds_pending_dialog", None)
     if pending_dialog:
@@ -1299,9 +1403,10 @@ if nav_selection == "📅 Daily Schedule":
                 with col_card:
                     if is_routine or item_type in ("buffer", "unallocated"):
                         extra_class = " ds-unallocated" if item_type == "unallocated" else ""
+                        badge_html = " <span style='display:inline-block; font-size:11px; color:#10b981; background:rgba(16,185,129,0.15); padding:1px 6px; border-radius:4px; margin-left:6px;'>Modified</span>" if item.get("is_overridden") else ""
                         st.html(f"""
                         <div class="ds-card{extra_class}" style="--bar-color: {bar_color};">
-                            <p class="ds-title">{title}</p>
+                            <p class="ds-title">{title}{badge_html}</p>
                             <p class="ds-subtitle">{subtitle}</p>
                         </div>
                         """)
@@ -1335,6 +1440,23 @@ if nav_selection == "📅 Daily Schedule":
                                     target_date=target_date,
                                     start_time=time_str.split("–")[0],
                                     duration=int(item.get("duration_minutes") or 30),
+                                )
+                    elif is_routine:
+                        with st.container(horizontal=True, horizontal_alignment="right"):
+                            if st.button("", key=f"ds_edit_rt_{idx}", icon=":material/edit:",
+                                         help=f"Edit {item.get('routine_name', 'routine')} for this date"):
+                                request_dialog(
+                                    "edit_routine",
+                                    target_date=target_date.isoformat(),
+                                    routine_type=item.get("routine_type", "custom"),
+                                    routine_key=item.get("routine_key", item.get("title")),
+                                    routine_name=item.get("routine_name", item.get("title")),
+                                    routine_icon=item.get("routine_icon", "✨"),
+                                    current_start=item.get("start_time"),
+                                    current_end=item.get("end_time"),
+                                    default_start=item.get("default_start", item.get("start_time")),
+                                    default_end=item.get("default_end", item.get("end_time")),
+                                    is_overridden=item.get("is_overridden", False),
                                 )
                     if not is_routine and item_type not in ("buffer", "unallocated"):
                         occ = item.get("occurrence", {})
