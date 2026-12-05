@@ -36,7 +36,7 @@ except ImportError:
 
 from app.add_task_form import render_add_task_form
 from app.analytics_ui import render_personal_analytics_page
-from app.database import initialize_database
+from app.database import get_connection, initialize_database
 from app.goals import (
     archive_goal,
     create_goal,
@@ -571,7 +571,7 @@ if nav_selection == "📅 Daily Schedule":
     # -----------------------------------------------------------------------
 
     @st.dialog("Edit task")
-    def edit_task_dialog(task_id):
+    def edit_task_dialog(task_id, occurrence_id=None):
         """Open a dialog to edit a task's properties."""
         task = get_task(task_id)
         if task is None:
@@ -620,13 +620,33 @@ if nav_selection == "📅 Daily Schedule":
         k_has_pref = f"edit_has_pref_{task_id}"
 
         cur_dur = int(task.estimated_minutes or 30)
-        if k_dur not in st.session_state:
-            st.session_state[k_dur] = cur_dur
-
         cur_start = time(9, 0)
-        if task.preferred_time:
+        has_time_val = task.preferred_time is not None
+
+        if occurrence_id:
+            conn_occ = get_connection()
+            try:
+                occ_row = conn_occ.execute(
+                    "SELECT start_time, end_time, status FROM task_occurrences WHERE id = ?",
+                    (occurrence_id,),
+                ).fetchone()
+                if occ_row and occ_row["start_time"]:
+                    parts = occ_row["start_time"].split(":")
+                    cur_start = time(int(parts[0]), int(parts[1]))
+                    has_time_val = True
+                    if occ_row["end_time"]:
+                        sm = int(parts[0]) * 60 + int(parts[1])
+                        em_parts = occ_row["end_time"].split(":")
+                        em = int(em_parts[0]) * 60 + int(em_parts[1])
+                        cur_dur = (em - sm) if em >= sm else (1440 - sm + em)
+            finally:
+                conn_occ.close()
+        elif task.preferred_time:
             parts = task.preferred_time.split(":")
             cur_start = time(int(parts[0]), int(parts[1]))
+
+        if k_dur not in st.session_state:
+            st.session_state[k_dur] = cur_dur
         if k_start not in st.session_state:
             st.session_state[k_start] = cur_start
 
@@ -679,7 +699,7 @@ if nav_selection == "📅 Daily Schedule":
 
         has_preferred_time = st.checkbox(
             "Set a preferred time",
-            value=task.preferred_time is not None,
+            value=has_time_val,
             key=k_has_pref,
         )
         new_preferred_time = None
@@ -794,7 +814,7 @@ if nav_selection == "📅 Daily Schedule":
 
         save_col, cancel_col = st.columns(2)
 
-        if save_col.button("Save", type="primary", use_container_width=True):
+        if save_col.button("Save", type="primary", use_container_width=True, key=f"save_edit_task_{task_id}"):
             changes = {}
 
             if new_title.strip() != task.title:
@@ -854,12 +874,56 @@ if nav_selection == "📅 Daily Schedule":
                 if end_str != task.end_date:
                     changes["end_date"] = end_str
 
-            if not changes:
+            occ_changed = False
+            new_st = pref_time_str
+            new_et = sync_end_time(new_preferred_time, final_duration).strftime("%H:%M") if new_preferred_time else None
+
+            if occurrence_id:
+                conn_chk = get_connection()
+                try:
+                    occ_row = conn_chk.execute(
+                        "SELECT start_time, end_time, is_fixed FROM task_occurrences WHERE id = ?",
+                        (occurrence_id,),
+                    ).fetchone()
+                    if occ_row:
+                        if occ_row["start_time"] != new_st or occ_row["end_time"] != new_et or bool(occ_row["is_fixed"]) != new_is_fixed:
+                            occ_changed = True
+                finally:
+                    conn_chk.close()
+
+            if not changes and not occ_changed:
                 st.info("No changes detected.")
                 return
 
             try:
-                update_task(task_id, changes)
+                if changes:
+                    update_task(task_id, changes)
+                if occurrence_id:
+                    conn_up = get_connection()
+                    try:
+                        with conn_up:
+                            conn_up.execute(
+                                """
+                                UPDATE task_occurrences
+                                SET start_time = ?,
+                                    end_time = ?,
+                                    is_fixed = ?
+                                WHERE id = ?
+                                """,
+                                (new_st, new_et, 1 if new_is_fixed else 0, occurrence_id),
+                            )
+                            conn_up.execute(
+                                """
+                                UPDATE task_history
+                                SET actual_minutes = CASE WHEN duration_source = 'estimated' THEN ? ELSE actual_minutes END,
+                                    actual_start = CASE WHEN duration_source = 'estimated' AND actual_start IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_start END,
+                                    actual_end = CASE WHEN duration_source = 'estimated' AND actual_end IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_end END
+                                WHERE occurrence_id = ?
+                                """,
+                                (final_duration, new_st, new_st, new_et, new_et, occurrence_id),
+                            )
+                    finally:
+                        conn_up.close()
             except ValueError as exc:
                 st.error(str(exc))
             else:
@@ -917,7 +981,7 @@ if nav_selection == "📅 Daily Schedule":
         )
 
         save_col, cancel_col = st.columns(2)
-        if save_col.button("Save", type="primary", use_container_width=True):
+        if save_col.button("Save", type="primary", use_container_width=True, key=f"save_resched_{occurrence_id}"):
             try:
                 reschedule_occurrence(
                     occurrence_id,
@@ -1529,7 +1593,7 @@ if nav_selection == "📅 Daily Schedule":
                                     if st.button("Edit activity", key=f"pop_edit_{occ_id}",
                                                  icon=":material/edit:",
                                                  help="Edit task properties"):
-                                        request_dialog("edit_task", task_id=task_id)
+                                        request_dialog("edit_task", task_id=task_id, occurrence_id=occ_id)
 
                                     if status == "pending":
                                         if st.button("Reschedule", key=f"pop_resched_{occ_id}",
@@ -1626,7 +1690,7 @@ if nav_selection == "📅 Daily Schedule":
                 with ua_c2:
                     with st.popover("⋮", use_container_width=True, help="More options for unscheduled task"):
                         if st.button("Edit activity", key=f"u_edit_{u_id}", icon=":material/edit:", help="Edit task properties"):
-                            edit_task_dialog(u_tid)
+                            edit_task_dialog(u_tid, occurrence_id=u_id)
                         is_rec = occ.get("task_type") == "recurring"
                         if st.button("Delete...", key=f"u_del_{u_id}", icon=":material/delete:", help="Delete occurrence or task"):
                             confirm_delete_occurrence_or_task(u_id, u_tid, u_title, is_rec)

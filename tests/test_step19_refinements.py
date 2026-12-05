@@ -280,3 +280,129 @@ def test_non_productive_tasks_do_not_show_completion_buttons_in_ui(db, monkeypat
     assert f"pop_resched_{occ_nonprod['id']}" in all_btn_keys
     assert f"pop_del_{occ_nonprod['id']}" in all_btn_keys
 
+
+def test_edit_completed_task_time_schedule_updates_timeline(db):
+    target = date(2026, 12, 10)
+    # 1. Create a task with preferred_time 09:00, 30 min duration
+    t = create_task(
+        TaskCreate(
+            title="Read Docs",
+            category="Work & Career",
+            estimated_minutes=30,
+            start_date="2026-12-10",
+            preferred_time="09:00",
+            is_productive=True,
+        ),
+        db_path=db,
+    )
+
+    generate_occurrences(target, target, db_path=db)
+    occs = get_occurrences(target, db_path=db)
+    occ = next(o for o in occs if o["task_id"] == t.id)
+    assert occ["start_time"] == "09:00"
+    assert occ["end_time"] == "09:30"
+
+    # Complete the occurrence with estimated duration
+    complete_occurrence(occ["id"], accept_planned_as_estimated=True, db_path=db)
+
+    # Verify completed
+    occs = get_occurrences(target, db_path=db)
+    occ = next(o for o in occs if o["task_id"] == t.id)
+    assert occ["status"] == "completed"
+
+    # 2. Update task: change preferred_time to 11:00 and duration to 60
+    update_task(t.id, {"preferred_time": "11:00", "estimated_minutes": 60}, db_path=db)
+
+    # 3. Verify occurrence has updated start/end time
+    occs = get_occurrences(target, db_path=db)
+    occ = next(o for o in occs if o["task_id"] == t.id)
+    assert occ["start_time"] == "11:00"
+    assert occ["end_time"] == "12:00"
+
+    # 4. Verify Daily Schedule timeline reflects the changed schedule
+    timeline = compute_integrated_daily_timeline(target, occs, db_path=db)["combined_timeline"]
+    item = next(i for i in timeline if i.get("title") == "Read Docs")
+    assert item["start_time"] == "11:00"
+    assert item["end_time"] == "12:00"
+    assert item["duration_minutes"] == 60
+    assert item["status"] == "completed"
+
+    # 5. Verify task_history row updated for estimated completion
+    conn = get_connection(db)
+    try:
+        h = conn.execute("SELECT * FROM task_history WHERE occurrence_id = ?", (occ["id"],)).fetchone()
+        assert h["actual_minutes"] == 60
+        assert h["duration_source"] == "estimated"
+    finally:
+        conn.close()
+
+
+def test_edit_completed_recurring_task_in_ui_and_reconcile(db, monkeypatch):
+    from streamlit.delta_generator_singletons import get_dg_singleton_instance
+    from streamlit.testing.v1 import AppTest
+    from datetime import time
+
+    monkeypatch.setattr(get_dg_singleton_instance().main_dg, "_form_data", None)
+    monkeypatch.setenv("TEMPO_DB_PATH", str(db))
+
+    target = date(2026, 12, 10)
+    t = create_task(
+        TaskCreate(
+            title="Daily Standup",
+            category="Work & Career",
+            estimated_minutes=15,
+            task_type="recurring",
+            recurrence_rule="daily",
+            start_date="2026-12-10",
+            end_date="2026-12-15",
+            preferred_time="09:00",
+            is_productive=True,
+        ),
+        db_path=db,
+    )
+
+    generate_occurrences(target, target + timedelta(days=2), db_path=db)
+    occs = get_occurrences(target, db_path=db)
+    occ = next(o for o in occs if o["task_id"] == t.id)
+    complete_occurrence(occ["id"], accept_planned_as_estimated=True, db_path=db)
+
+    # 1. Verify AppTest opens Edit activity dialog for completed occurrence with prefilled values
+    at = AppTest.from_file("../app/main.py", default_timeout=60)
+    at.session_state["selected_date"] = target
+    at.run()
+
+    at.button(key=f"pop_edit_{occ['id']}").click().run()
+    assert not at.exception
+    assert at.number_input(key=f"edit_dur_{t.id}").value == 15
+    assert at.time_input(key=f"edit_pref_time_{t.id}").value == time(9, 0)
+    assert at.button(key=f"save_edit_task_{t.id}") is not None
+
+    # 2. Update task schedule (duration=45, preferred_time="10:00")
+    update_task(t.id, {"preferred_time": "10:00", "estimated_minutes": 45}, db_path=db)
+
+    # 3. Verify occurrence has updated start_time, end_time, and status
+    occs_after = get_occurrences(target, db_path=db)
+    occ_after = next(o for o in occs_after if o["id"] == occ["id"])
+    assert occ_after["start_time"] == "10:00"
+    assert occ_after["end_time"] == "10:45"
+    assert occ_after["status"] == "completed"
+
+    # 4. Verify Daily Schedule timeline reflects the updated schedule
+    timeline = compute_integrated_daily_timeline(target, occs_after, db_path=db)["combined_timeline"]
+    item = next(i for i in timeline if i.get("title") == "Daily Standup")
+    assert item["start_time"] == "10:00"
+    assert item["end_time"] == "10:45"
+    assert item["duration_minutes"] == 45
+    assert item["status"] == "completed"
+
+    # 5. Verify task_history row updated for estimated completion
+    conn = get_connection(db)
+    try:
+        h = conn.execute("SELECT * FROM task_history WHERE occurrence_id = ?", (occ["id"],)).fetchone()
+        assert h["actual_minutes"] == 45
+        assert h["duration_source"] == "estimated"
+    finally:
+        conn.close()
+
+
+

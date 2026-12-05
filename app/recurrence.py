@@ -140,9 +140,9 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                             )
                     else:
                         # Completed or skipped occurrence:
-                        # Update planned duration / end_time and is_fixed while preserving
+                        # Update planned duration, start_time, end_time and is_fixed while preserving
                         # completion status, completed_at, and historical records.
-                        occ_start = row["start_time"] or task.preferred_time
+                        occ_start = task.preferred_time if task.preferred_time is not None else row["start_time"]
                         new_occ_end = calculate_end_time(
                             occ_start,
                             task.estimated_minutes,
@@ -150,7 +150,7 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                         conn.execute(
                             """
                             UPDATE task_occurrences
-                            SET start_time = COALESCE(?, start_time),
+                            SET start_time = ?,
                                 end_time = ?,
                                 is_fixed = ?
                             WHERE id = ?
@@ -162,6 +162,17 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                                 row["id"],
                             ),
                         )
+                        if row["status"] == "completed":
+                            conn.execute(
+                                """
+                                UPDATE task_history
+                                SET actual_minutes = CASE WHEN duration_source = 'estimated' THEN ? ELSE actual_minutes END,
+                                    actual_start = CASE WHEN duration_source = 'estimated' AND actual_start IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_start END,
+                                    actual_end = CASE WHEN duration_source = 'estimated' AND actual_end IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_end END
+                                WHERE occurrence_id = ?
+                                """,
+                                (task.estimated_minutes, occ_start, occ_start, new_occ_end, new_occ_end, row["id"]),
+                            )
                 return deleted_count
 
             # --- Recurring task reconciliation ---
@@ -212,7 +223,7 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                         )
                 else:
                     # Completed or skipped occurrence of recurring task:
-                    occ_start = row["start_time"] or task.preferred_time
+                    occ_start = task.preferred_time if task.preferred_time is not None else row["start_time"]
                     new_occ_end = calculate_end_time(
                         occ_start,
                         task.estimated_minutes,
@@ -220,16 +231,29 @@ def reconcile_task_occurrences(task: Task, db_path=None) -> int:
                     conn.execute(
                         """
                         UPDATE task_occurrences
-                        SET end_time = ?,
+                        SET start_time = ?,
+                            end_time = ?,
                             is_fixed = ?
                         WHERE id = ?
                         """,
                         (
+                            occ_start,
                             new_occ_end,
                             1 if task.is_fixed else 0,
                             row["id"],
                         ),
                     )
+                    if row["status"] == "completed":
+                        conn.execute(
+                            """
+                            UPDATE task_history
+                            SET actual_minutes = CASE WHEN duration_source = 'estimated' THEN ? ELSE actual_minutes END,
+                                actual_start = CASE WHEN duration_source = 'estimated' AND actual_start IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_start END,
+                                actual_end = CASE WHEN duration_source = 'estimated' AND actual_end IS NOT NULL AND ? IS NOT NULL THEN ? ELSE actual_end END
+                            WHERE occurrence_id = ?
+                            """,
+                            (task.estimated_minutes, occ_start, occ_start, new_occ_end, new_occ_end, row["id"]),
+                        )
 
             if task.is_active and task.task_type == "recurring" and pending_dates and max_date:
                 min_pending_date = min(pending_dates)
