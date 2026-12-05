@@ -40,6 +40,7 @@ CATEGORY_COLORS = {
     "Household Chores": "#8C9BAE",
     "Social & Family": "#F28E2B",
     "Personal Care": "#D4A5A5",
+    "Transportation": "#8D6E63",
     "Rest": "#79706E",
     "Other / Uncategorized": "#A0A0A0",
 }

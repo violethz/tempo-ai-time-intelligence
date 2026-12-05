@@ -199,9 +199,9 @@ It is designed to grow into an intelligent, AI-powered personal planner for prof
   - Overridden routine blocks display a green `Modified` badge and can be reset back to default with one click.
   - 24-hour daily time accounting, slot conflict detection, and buffer computations automatically reflect date-specific routine overrides.
 - **Activity Categories and Productive Time**:
-  - 8 standard categories: `Work & Career`, `Learning`, `Household Chores`, `Health & Wellbeing`, `Hobbies & Leisure`, `Social & Family`, `Personal Care`, and `Rest`.
+  - 9 standard categories: `Work & Career`, `Learning`, `Household Chores`, `Health & Wellbeing`, `Hobbies & Leisure`, `Social & Family`, `Personal Care`, `Transportation` (transit/commute), and `Rest`.
   - Independent `is_productive` classification: user override toggle when creating, editing, or logging tasks.
-  - Sensible defaults: Household Chores, Personal Care, and Rest default to non-productive; Work & Career, Learning, Health & Wellbeing, etc. default to productive.
+  - Sensible defaults: Household Chores, Personal Care, Transportation, and Rest default to non-productive; Work & Career, Learning, Health & Wellbeing, etc. default to productive.
   - Non-productive activities strictly occupy calendar time, participate in conflict detection, and participate in mathematical CP-SAT scheduling optimization without consuming daily productive limits.
 
 ---

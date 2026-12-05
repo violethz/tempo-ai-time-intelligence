@@ -153,11 +153,13 @@ def test_standard_categories_and_defaults():
     assert "Hobbies & Leisure" in STANDARD_CATEGORIES
     assert "Social & Family" in STANDARD_CATEGORIES
     assert "Personal Care" in STANDARD_CATEGORIES
+    assert "Transportation" in STANDARD_CATEGORIES
     assert "Rest" in STANDARD_CATEGORIES
 
     # Non-productive defaults
     assert default_is_productive("Household Chores") is False
     assert default_is_productive("Personal Care") is False
+    assert default_is_productive("Transportation") is False
     assert default_is_productive("Rest") is False
 
     # Productive defaults

@@ -17,12 +17,14 @@ STANDARD_CATEGORIES = [
     "Hobbies & Leisure",
     "Social & Family",
     "Personal Care",
+    "Transportation",
     "Rest",
 ]
 
 DEFAULT_NON_PRODUCTIVE_CATEGORIES = {
     "Household Chores",
     "Personal Care",
+    "Transportation",
     "Rest",
 }
 
